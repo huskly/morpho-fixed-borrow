@@ -38,10 +38,12 @@ collateral token, LLTV **and oracle**. Markets with other oracles are priced ver
 ```sh
 npm install
 export ETH_FROM=0xYourAddress
+export HD_PATH="m/44'/60'/0'/0/N"        # optional; defaults to m/44'/60'/0'/0/0
 export ETH_RPC_URL=https://...           # optional; defaults to a public RPC
 ```
 
-Use `--hd-path "m/44'/60'/0'/0/N"` if the account is not at the default index. Find the index with
+You can also place `ETH_FROM`, `HD_PATH`, and `ETH_RPC_URL` in a `.env` file in the project root (shell environment
+variables and CLI flags take precedence). Find the account index with
 `cast wallet address --trezor --mnemonic-derivation-path "m/44'/60'/0'/0/N"` for N = 0, 1, 2, ...
 
 ## Commands

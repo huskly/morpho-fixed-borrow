@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { existsSync } from "node:fs";
 import { parseArgs } from "node:util";
 import {
   createPublicClient,
@@ -74,7 +75,7 @@ Options:
   --from          Your address (default: $ETH_FROM)
   --rpc-url       Ethereum RPC (default: $ETH_RPC_URL or ${DEFAULT_RPC})
   --signer        trezor (default) | unlocked (local anvil fork only)
-  --hd-path       Trezor derivation path (default: cast's default, m/44'/60'/0'/0/0)
+  --hd-path       Trezor derivation path (default: $HD_PATH or cast's default, m/44'/60'/0'/0/0)
   --yes           Do not ask for confirmation before each transaction
 `;
 
@@ -1042,9 +1043,12 @@ async function revoke(client: PublicClient, sender: Sender) {
 async function main() {
   const command = positionals[0];
   if (opts.help || !command) return console.log(USAGE);
-  const from = opts.from ?? process.env.ETH_FROM;
+  const envPath = new URL("../.env", import.meta.url);
+  if (existsSync(envPath)) process.loadEnvFile(envPath);
+  const from = opts.from || process.env.ETH_FROM;
   if (!from) throw new Error("--from (or $ETH_FROM) is required");
-  const rpcUrl = opts["rpc-url"] ?? process.env.ETH_RPC_URL ?? DEFAULT_RPC;
+  const rpcUrl = opts["rpc-url"] || process.env.ETH_RPC_URL || DEFAULT_RPC;
+  const hdPath = opts["hd-path"] || process.env.HD_PATH || undefined;
   if (opts.signer !== "trezor" && opts.signer !== "unlocked")
     throw new Error("--signer must be trezor or unlocked");
   const sender: Sender = {
@@ -1052,7 +1056,7 @@ async function main() {
     rpcUrl,
     signer:
       opts.signer === "trezor"
-        ? { kind: "trezor", hdPath: opts["hd-path"] }
+        ? { kind: "trezor", hdPath }
         : { kind: "unlocked" },
     yes: opts.yes!,
   };
