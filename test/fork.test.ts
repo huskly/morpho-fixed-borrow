@@ -1,19 +1,8 @@
 import assert from "node:assert/strict";
-import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { after, before, test } from "node:test";
-import { promisify } from "node:util";
-import {
-  createTestClient,
-  http,
-  parseAbi,
-  publicActions,
-  walletActions,
-  type Address,
-} from "viem";
+import { test } from "node:test";
 import { blueAbi, erc20Abi, midnightAbi } from "../src/abi.ts";
 import {
   CALLBACK,
-  DEFAULT_RPC,
   LOANS,
   MIDNIGHT,
   MORPHO_BLUE,
@@ -25,99 +14,21 @@ import {
   readBlue,
   readMidnightPosition,
 } from "../src/morpho.ts";
+import {
+  MATURITY,
+  ROLL_MATURITY,
+  USER,
+  cli,
+  client,
+  fundUsdc,
+  isoDate,
+  useAnvilFork,
+} from "./fork-helpers.ts";
 
-// Rehearses the full flow on a local fork of Ethereum mainnet, impersonating the real account.
-// Env: FORK_URL (default: public RPC), FORK_ACCOUNT (default: $ETH_FROM; required), MATURITY (default: 2026-12-25),
-// ROLL_MATURITY (default: 2027-03-26). Migration runs only for loans that still have Blue debt; the roll then moves
-// each MATURITY position to ROLL_MATURITY.
-const FORK_URL = process.env.FORK_URL ?? DEFAULT_RPC;
-const account = process.env.FORK_ACCOUNT ?? process.env.ETH_FROM;
-if (!account)
-  throw new Error(
-    "set FORK_ACCOUNT (or ETH_FROM) to the account to impersonate on the fork",
-  );
-const USER = account as Address;
-const MATURITY = process.env.MATURITY ?? "2026-12-25";
-const ROLL_MATURITY = process.env.ROLL_MATURITY ?? "2027-03-26";
-const isoDate = (ts: bigint) =>
-  new Date(Number(ts) * 1000).toISOString().slice(0, 10);
-const PORT = 8547;
-const transferAbi = parseAbi([
-  "function transfer(address to, uint256 amount) returns (bool)",
-]);
-const LOCAL = `http://127.0.0.1:${PORT}`;
-
-const client = createTestClient({ mode: "anvil", transport: http(LOCAL) })
-  .extend(publicActions)
-  .extend(walletActions);
-let anvil: ChildProcess;
-
-async function cli(...args: string[]) {
-  const { stdout } = await promisify(execFile)(
-    "node",
-    [
-      "src/cli.ts",
-      ...args,
-      ...(process.env.MARKET && !args.includes("--market")
-        ? ["--market", process.env.MARKET]
-        : []),
-      "--from",
-      USER,
-      "--rpc-url",
-      LOCAL,
-      "--signer",
-      "unlocked",
-      "--yes",
-    ],
-    { maxBuffer: 10 * 1024 * 1024 },
-  ).catch((err) => {
-    throw new Error(
-      `cli ${args.join(" ")} failed:\n${err.stdout}\n${err.stderr}`,
-    );
-  });
-  console.log(stdout);
-  return stdout;
-}
-
-// Gives the impersonated account USDC on the fork, taken from Morpho Blue's balance.
-async function fundUsdc(amount: bigint) {
-  await client.setBalance({ address: MORPHO_BLUE, value: 10n ** 18n });
-  await client.impersonateAccount({ address: MORPHO_BLUE });
-  await client.writeContract({
-    account: MORPHO_BLUE,
-    chain: null,
-    address: USDC,
-    abi: transferAbi,
-    functionName: "transfer",
-    args: [USER, amount],
-  });
-}
-
-before(async () => {
-  anvil = spawn(
-    "anvil",
-    [
-      "--fork-url",
-      FORK_URL,
-      "--port",
-      String(PORT),
-      "--auto-impersonate",
-      "--silent",
-    ],
-    { stdio: "inherit" },
-  );
-  for (let i = 0; i < 100; i++) {
-    try {
-      await client.getBlockNumber();
-      return;
-    } catch {
-      await new Promise((r) => setTimeout(r, 200));
-    }
-  }
-  throw new Error("anvil did not start");
-});
-
-after(() => anvil?.kill());
+// Rehearses the full flow on a local fork of Ethereum mainnet, impersonating the real account (see fork-helpers.ts).
+// Migration runs only for loans that still have Blue debt; the roll then moves each MATURITY position to
+// ROLL_MATURITY.
+useAnvilFork();
 
 for (const [key, loan] of Object.entries(LOANS).filter(
   ([key]) => !process.env.LOAN || key === process.env.LOAN,

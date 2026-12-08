@@ -13,6 +13,14 @@ export const RENEWAL_CALLBACK: Address =
   "0xAbae3A858f53C7010D07ee930b3a0621adcFBBA8";
 export const USDC: Address = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
 
+// Uniswap v3 on Ethereum, used by the consolidation callback to swap collateral (e.g. WBTC into cbBTC).
+export const SWAP_ROUTER: Address =
+  "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45";
+export const UNISWAP_QUOTER: Address =
+  "0x61fFE014bA17989E743c5F6cB21bF9697530B21e";
+// 0.01% fee tier: the only WBTC/cbBTC pool with real liquidity.
+export const SWAP_POOL_FEE = 100;
+
 export const MORPHO_API = "https://api.morpho.org";
 export const DEFAULT_RPC = "https://ethereum-rpc.publicnode.com";
 

@@ -23,9 +23,16 @@ import {
   MIDNIGHT,
   MORPHO_BLUE,
   RENEWAL_CALLBACK,
+  SWAP_POOL_FEE,
   USDC,
   type LoanConfig,
 } from "./config.ts";
+import {
+  consolidateCallbackData,
+  consolidatorDeployData,
+  quoteSwap,
+  verifyConsolidator,
+} from "./consolidator.ts";
 import {
   formatUnits,
   maxDebt,
@@ -66,12 +73,19 @@ Commands:
                                Repay part of the Midnight loan early, at face value (1 USDC per unit)
   advise   [--loan L] [--ref 7d|1m] [--max-rate PCT]
                                Whether to roll each Midnight loan now or wait, and into which maturity
+  consolidate --loan L --merge M --from-maturity YYYY-MM-DD --maturity YYYY-MM-DD --max-rate PCT [--slippage PCT]
+                               Close the L and M loans maturing --from-maturity and open one L loan at --maturity,
+                               swapping M's collateral into L's on Uniswap v3, in one take()
+  deploy-consolidator          Deploy the consolidation callback from the local contracts/ build
   revoke                       Remove the callbacks' authorizations on Blue and Midnight
 
 Options:
   --loan          ${Object.keys(LOANS).join(" | ")}
   --ref           Blue borrow rate average used as the reference by advise: 7d (default) | 1m
   --market        Use only this exact Midnight market id
+  --merge         Loan whose collateral consolidate swaps into the --loan collateral
+  --slippage      Max swap slippage for consolidate, in percent (default: 0.3)
+  --consolidator  Deployed consolidation callback (default: $CONSOLIDATOR)
   --from          Your address (default: $ETH_FROM)
   --rpc-url       Ethereum RPC (default: $ETH_RPC_URL or ${DEFAULT_RPC})
   --signer        trezor (default) | unlocked (local anvil fork only)
@@ -90,6 +104,9 @@ const { positionals, values: opts } = parseArgs({
     amount: { type: "string" },
     buffer: { type: "string", default: "1" },
     ref: { type: "string", default: "7d" },
+    merge: { type: "string" },
+    slippage: { type: "string", default: "0.3" },
+    consolidator: { type: "string" },
     from: { type: "string" },
     "rpc-url": { type: "string" },
     signer: { type: "string", default: "trezor" },
@@ -116,12 +133,12 @@ function required(name: keyof typeof opts): string {
   return v;
 }
 
-function loanArg(): LoanConfig {
-  const key = required("loan").toLowerCase();
+function loanArg(name: "loan" | "merge" = "loan"): LoanConfig {
+  const key = required(name).toLowerCase();
   const loan = LOANS[key];
   if (!loan)
     throw new Error(
-      `unknown --loan ${key}; expected one of ${Object.keys(LOANS).join(", ")}`,
+      `unknown --${name} ${key}; expected one of ${Object.keys(LOANS).join(", ")}`,
     );
   return loan;
 }
@@ -162,8 +179,14 @@ async function verifyDeployment(client: PublicClient) {
   }
 }
 
+function consolidatorAddress(): Address | undefined {
+  const a = opts.consolidator || process.env.CONSOLIDATOR;
+  return a ? getAddress(a) : undefined;
+}
+
 async function authorizations(client: PublicClient, user: Address) {
-  const [blue, midnight, renewal] = await Promise.all([
+  const consolidator = consolidatorAddress();
+  const [blue, midnight, renewal, consolidate] = await Promise.all([
     client.readContract({
       address: MORPHO_BLUE,
       abi: blueAbi,
@@ -182,8 +205,16 @@ async function authorizations(client: PublicClient, user: Address) {
       functionName: "isAuthorized",
       args: [user, RENEWAL_CALLBACK],
     }),
+    consolidator
+      ? client.readContract({
+          address: MIDNIGHT,
+          abi: midnightAbi,
+          functionName: "isAuthorized",
+          args: [user, consolidator],
+        })
+      : false,
   ]);
-  return { blue, midnight, renewal };
+  return { blue, midnight, renewal, consolidator, consolidate };
 }
 
 async function mirrorForMaturity(
@@ -231,6 +262,10 @@ async function status(client: PublicClient, user: Address) {
   console.log(
     `Renewal callback ${RENEWAL_CALLBACK} authorized on Midnight: ${auth.renewal}`,
   );
+  if (auth.consolidator)
+    console.log(
+      `Consolidation callback ${auth.consolidator} authorized on Midnight: ${auth.consolidate}`,
+    );
   const now = (await client.getBlock()).timestamp;
   for (const loan of Object.values(LOANS)) {
     const blue = await readBlue(client, loan.blueMarketId, user);
@@ -890,6 +925,230 @@ async function roll(client: PublicClient, sender: Sender) {
   await status(client, user);
 }
 
+// Midnight position of `loan` maturing on `maturity` (debt or collateral), if any.
+async function positionAt(
+  client: PublicClient,
+  user: Address,
+  loan: LoanConfig,
+  maturity: string,
+) {
+  const blue = await readBlue(client, loan.blueMarketId, user);
+  for (const c of await findMirrorMarkets(blue.marketParams)) {
+    if (isoDate(c.market.maturity) !== maturity) continue;
+    const pos = await readMidnightPosition(client, c, user);
+    if (pos.debt > 0n || pos.collateral > 0n) return { loan, c, pos };
+  }
+}
+
+type ConsolidationPlan = Awaited<ReturnType<typeof planConsolidation>>;
+
+// Sizes the new loan so its proceeds repay both source debts exactly, and quotes the collateral swap.
+async function planConsolidation(
+  client: PublicClient,
+  user: Address,
+  loan: LoanConfig,
+  merge: LoanConfig,
+  fromMaturity: string,
+  target: Candidate,
+) {
+  const keep = await positionAt(client, user, loan, fromMaturity);
+  const other = await positionAt(client, user, merge, fromMaturity);
+  if (!other)
+    throw new Error(
+      `no ${merge.symbol}/USDC Midnight position maturing ${fromMaturity}`,
+    );
+  const sources = keep ? [keep, other] : [other];
+  const debt = sources.reduce((sum, s) => sum + s.pos.debt, 0n);
+  if (debt === 0n) throw new Error("no debt to consolidate");
+
+  const mergeToken =
+    other.c.market.collateralParams[other.c.collateralIndex].token;
+  const params = target.market.collateralParams[target.collateralIndex];
+  if (target.market.collateralParams.some((p) => p.token === mergeToken))
+    throw new Error(
+      `target market lists ${merge.symbol} as collateral; no swap is needed`,
+    );
+  const slippage = Number(opts.slippage);
+  if (!(slippage >= 0 && slippage <= 5))
+    throw new Error("--slippage must be between 0 and 5 (percent)");
+  const swapQuote = await quoteSwap(
+    client,
+    mergeToken,
+    params.token,
+    other.pos.collateral,
+    SWAP_POOL_FEE,
+  );
+  const minSwapOut =
+    (swapQuote * BigInt(10_000 - Math.round(slippage * 100))) / 10_000n;
+
+  const [best] = await quoteBorrow(target.id, debt);
+  if (!best) throw new Error("no lender offers on the target market");
+  const sp = await sellerPrice(client, target, tickToPrice(best.offer.tick));
+  const units = unitsForExactAssets(debt, sp.price);
+  if (sellerAssetsForUnits(units, sp.price) !== debt)
+    throw new Error("could not size the take to repay both loans exactly");
+  if (units > best.units)
+    throw new Error(
+      `best offer only covers ${usd(sellerAssetsForUnits(best.units, sp.price))} USDC of the ${usd(debt)} needed`,
+    );
+  const apr = priceToApr(sp.price, sp.ttm);
+  const maxRate = Number(required("max-rate")) / 100;
+  if (!(apr <= maxRate))
+    throw new Error(`rate ${pct(apr)} is above --max-rate ${pct(maxRate)}`);
+
+  const existing = await readMidnightPosition(client, target, user);
+  const price = await oraclePrice(client, params.oracle);
+  const now = (await client.getBlock()).timestamp;
+  return {
+    sources,
+    other,
+    target,
+    debt,
+    best,
+    sp,
+    units,
+    apr,
+    swapQuote,
+    minSwapOut,
+    slippage,
+    existing,
+    params,
+    price,
+    now,
+  };
+}
+
+function printConsolidationPlan(
+  loan: LoanConfig,
+  merge: LoanConfig,
+  p: ConsolidationPlan,
+) {
+  const moved = p.sources
+    .filter((s) => s !== p.other)
+    .reduce((sum, s) => sum + s.pos.collateral, 0n);
+  const newDebt = p.existing.debt + p.units;
+  const collAt = (swapOut: bigint) => p.existing.collateral + moved + swapOut;
+  const fmt = (x: bigint, l: LoanConfig) =>
+    `${formatUnits(x, l.decimals, 8)} ${l.symbol}`;
+  const sourceMaturity = p.other.c.market.maturity;
+  const early = sourceMaturity > p.now ? sourceMaturity - p.now : 0n;
+  console.log(`
+Consolidation plan (${p.sources.map((s) => s.loan.symbol).join(" + ")} -> ${loan.symbol}/USDC)
+${p.sources
+  .map(
+    (s) =>
+      `  Close:              ${s.loan.symbol} ${isoDate(s.c.market.maturity)} (${daysLeft(s.c.market.maturity, p.now)}): owes ${usd(s.pos.debt)} USDC, ${fmt(s.pos.collateral, s.loan)}  ${s.c.id}`,
+  )
+  .join("\n")}
+  Into:               ${isoDate(p.target.market.maturity)} (${(Number(p.sp.ttm) / 86400).toFixed(1)} days)  ${p.target.id}
+  Fixed rate:         ${pct(p.apr)} APR (tick ${p.best.offer.tick}, settlement fee ${formatUnits(p.sp.settlementFee, 18, 6)} per unit)
+  Lender:             ${p.best.offer.maker}
+  USDC borrowed:      ${usd(p.debt)} -> repays all closed loans
+  Owed at new maturity: ${usd(p.units)} USDC (interest ${usd(p.units - p.debt)})
+  Swap:               ${fmt(p.other.pos.collateral, merge)} -> ~${fmt(p.swapQuote, loan)} on Uniswap v3 (${SWAP_POOL_FEE / 10_000}% pool)
+  Swap minimum:       ${fmt(p.minSwapOut, loan)} (--slippage ${p.slippage}%); the take reverts below it
+  New position:       debt ${usd(newDebt)}, collateral ${fmt(collAt(p.swapQuote), loan)}, HF ${healthFactor(collAt(p.swapQuote), p.price, p.params.lltv, newDebt)} (${healthFactor(collAt(p.minSwapOut), p.price, p.params.lltv, newDebt)} at the swap minimum)${
+    early > 0n
+      ? `\n  Repaying early:     the old debt is repaid at face value ${(Number(early) / 86400).toFixed(1)} days before maturity; ` +
+        `~${usd((p.debt * BigInt(Math.round(p.apr * 1e6)) * early) / (365n * 86400n * 1_000_000n))} USDC of extra interest`
+      : ""
+  }
+`);
+}
+
+async function consolidate(client: PublicClient, sender: Sender) {
+  const user = sender.from;
+  const consolidator = consolidatorAddress();
+  if (!consolidator)
+    throw new Error(
+      "--consolidator (or $CONSOLIDATOR) is required; deploy one with deploy-consolidator",
+    );
+  await verifyConsolidator(client, consolidator);
+  const loan = loanArg();
+  const merge = loanArg("merge");
+  if (merge === loan) throw new Error("--merge must differ from --loan");
+  const fromMaturity = required("from-maturity");
+  const blue = await readBlue(client, loan.blueMarketId, user);
+  const target = await mirrorForMaturity(
+    blue.marketParams,
+    required("maturity"),
+  );
+  if (isoDate(target.market.maturity) <= fromMaturity)
+    throw new Error("--maturity must be after --from-maturity");
+
+  const plan = () =>
+    planConsolidation(client, user, loan, merge, fromMaturity, target);
+  printConsolidationPlan(loan, merge, await plan());
+  console.log(
+    `  Consolidation callback: ${consolidator} (matches the local build)`,
+  );
+  await confirm(sender, "Proceed with this consolidation?");
+  await checkSigner(sender);
+
+  const auth = await authorizations(client, user);
+  if (!auth.consolidate) {
+    await send(
+      client,
+      sender,
+      "Authorize consolidation callback on Morpho Midnight",
+      MIDNIGHT,
+      encodeFunctionData({
+        abi: midnightAbi,
+        functionName: "setIsAuthorized",
+        args: [consolidator, true, user],
+      }),
+    );
+  }
+
+  const fresh = await plan();
+  console.log(
+    `\nFresh quote: ${pct(fresh.apr)} APR, borrow ${usd(fresh.debt)} USDC, owe ${usd(fresh.units)} USDC at ${isoDate(target.market.maturity)}, ` +
+      `swap minimum ${formatUnits(fresh.minSwapOut, loan.decimals, 8)} ${loan.symbol}`,
+  );
+  await send(
+    client,
+    sender,
+    "Take fixed-rate offer and consolidate (Midnight.take)",
+    MIDNIGHT,
+    takeCalldata(
+      user,
+      fresh.best,
+      fresh.units,
+      consolidator,
+      consolidateCallbackData(
+        fresh.sources.map((s) => s.c.market),
+        target.collateralIndex,
+        SWAP_POOL_FEE,
+        fresh.minSwapOut,
+      ),
+    ),
+  );
+  console.log(
+    "\nDone. Revoke the callback with revoke when finished. Current state:",
+  );
+  await status(client, user);
+}
+
+async function deployConsolidator(client: PublicClient, sender: Sender) {
+  console.log(
+    "Deploys MidnightConsolidateCallback from contracts/out (run `forge build` in contracts/ first).",
+  );
+  await confirm(sender, "Deploy the consolidation callback?");
+  await checkSigner(sender);
+  const address = await send(
+    client,
+    sender,
+    "Deploy MidnightConsolidateCallback",
+    undefined,
+    consolidatorDeployData(),
+  );
+  if (!address) throw new Error("no contract address in the receipt");
+  await verifyConsolidator(client, address);
+  console.log(
+    `\nDeployed at ${address}. Set CONSOLIDATOR=${address} in .env or pass --consolidator.`,
+  );
+}
+
 async function adviseRolls(client: PublicClient, user: Address) {
   if (opts.ref !== "7d" && opts.ref !== "1m")
     throw new Error("--ref must be 7d or 1m");
@@ -982,7 +1241,7 @@ async function adviseRolls(client: PublicClient, user: Address) {
 async function revoke(client: PublicClient, sender: Sender) {
   const user = sender.from;
   const auth = await authorizations(client, user);
-  if (!auth.blue && !auth.midnight && !auth.renewal)
+  if (!auth.blue && !auth.midnight && !auth.renewal && !auth.consolidate)
     return console.log("No callback is authorized. Nothing to revoke.");
   await checkSigner(sender);
   if (auth.blue) {
@@ -1021,6 +1280,19 @@ async function revoke(client: PublicClient, sender: Sender) {
         abi: midnightAbi,
         functionName: "setIsAuthorized",
         args: [RENEWAL_CALLBACK, false, user],
+      }),
+    );
+  }
+  if (auth.consolidate) {
+    await send(
+      client,
+      sender,
+      "Revoke consolidation callback on Morpho Midnight",
+      MIDNIGHT,
+      encodeFunctionData({
+        abi: midnightAbi,
+        functionName: "setIsAuthorized",
+        args: [auth.consolidator!, false, user],
       }),
     );
   }
@@ -1080,6 +1352,10 @@ async function main() {
       return repay(client, sender);
     case "advise":
       return adviseRolls(client, sender.from);
+    case "consolidate":
+      return consolidate(client, sender);
+    case "deploy-consolidator":
+      return deployConsolidator(client, sender);
     case "revoke":
       return revoke(client, sender);
     default:

@@ -219,17 +219,31 @@ Rehearse a roll into a later market that uses the reviewed oracle on a fork befo
 LOAN=wsteth MATURITY=2026-12-25 ROLL_MATURITY=2027-01-29 npm run test:fork
 ```
 
-## Consolidation callback (work in progress)
+## consolidate (unaudited)
 
-`contracts/` holds `MidnightConsolidateCallback`, an unaudited taker callback for `Midnight.take()`. In one
-transaction it repays one or more source Midnight loans in full from the new borrow, moves all their collateral to the
-target market, and swaps collateral the target does not list (for example WBTC into cbBTC) through one Uniswap v3
-pool via SwapRouter02. The swap must return at least `minSwapOut`, or the whole take reverts. Surplus proceeds go back
-to the borrower. It is not deployed and the CLI does not use it yet.
+Closes two loans maturing on the same date (for example cbBTC and WBTC on 2026-12-25) and opens one fixed-rate loan in
+the `--loan` market at a later maturity, in a single `take()`:
 
 ```sh
-cd contracts
-forge test -vv   # mainnet fork (ETH_RPC_URL, default public RPC), synthetic borrower and lender
+node src/cli.ts deploy-consolidator          # once; then set CONSOLIDATOR=0x... in .env
+node src/cli.ts consolidate --loan cbbtc --merge wbtc --from-maturity 2026-12-25 --maturity 2027-03-26 \
+  --max-rate 6 --slippage 0.3
+node src/cli.ts revoke                       # also revokes $CONSOLIDATOR
+```
+
+The taker callback is `MidnightConsolidateCallback` in `contracts/`, deployed by you; it is not a Tenor contract and
+has not been audited. Within the take it repays both source debts in full from the new borrow, moves the `--loan`
+collateral to the target market, swaps the `--merge` collateral into the `--loan` collateral through the Uniswap v3
+0.01% pool (SwapRouter02), and supplies it. The swap must return at least the quoted amount minus `--slippage`, or the
+whole take reverts; Midnight then checks the new position's health. Before using a deployment, the CLI checks that its
+runtime code matches the local `forge build` output and that it is wired to Midnight and SwapRouter02.
+
+The plan shows the combined debt, the rate, the expected and minimum swap output, the resulting health factor, and the
+extra interest of repaying early. Repaying before maturity costs face value, so run it close to maturity, like `roll`.
+
+```sh
+cd contracts && forge build && forge test -vv   # contract tests, synthetic positions on a mainnet fork
+npm run test:fork:consolidate                   # CLI rehearsal with your positions (FORK_ACCOUNT/ETH_FROM) on anvil
 ```
 
 ## Local CI checks

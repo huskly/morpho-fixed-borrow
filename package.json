@@ -13,6 +13,7 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test test/unit.test.ts",
     "test:fork": "node --test --test-concurrency=1 test/fork.test.ts",
+    "test:fork:consolidate": "node --test test/consolidate.fork.test.ts",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
