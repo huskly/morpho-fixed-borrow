@@ -33,6 +33,7 @@ contract MidnightConsolidateCallback is ISellCallback {
     error SameMarket();
     error InsufficientProceeds();
     error SlippageExceeded();
+    error PartialSwap();
     error TokenCallFailed();
 
     IMidnight public immutable MIDNIGHT;
@@ -76,7 +77,7 @@ contract MidnightConsolidateCallback is ISellCallback {
         }
         if (swapOut < d.minSwapOut) revert SlippageExceeded();
 
-        uint256 leftover = IERC20(market.loanToken).balanceOf(address(this));
+        uint256 leftover = sellerAssets - repaid;
         if (leftover > 0) _call(market.loanToken, abi.encodeCall(IERC20.transfer, (seller, leftover)));
         return CALLBACK_SUCCESS;
     }
@@ -99,6 +100,7 @@ contract MidnightConsolidateCallback is ISellCallback {
             (bool found, uint256 index) = _findCollateral(target, token);
             if (!found) {
                 address targetToken = target.collateralParams[targetIndex].token;
+                uint256 expectedBalance = IERC20(token).balanceOf(address(this)) - amount;
                 _approve(token, address(ROUTER), amount);
                 amount = ROUTER.exactInputSingle(
                     ISwapRouter02.ExactInputSingleParams({
@@ -111,6 +113,8 @@ contract MidnightConsolidateCallback is ISellCallback {
                         sqrtPriceLimitX96: 0
                     })
                 );
+                // A v3 swap can stop early at the price limit; the whole amount must be sold.
+                if (IERC20(token).balanceOf(address(this)) != expectedBalance) revert PartialSwap();
                 swapOut += amount;
                 token = targetToken;
                 index = targetIndex;

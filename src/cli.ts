@@ -968,16 +968,41 @@ async function planConsolidation(
     throw new Error(
       `target market lists ${merge.symbol} as collateral; no swap is needed`,
     );
+  // The callback moves every collateral slot of each source; only the merged loan's collateral is quoted and swapped.
+  for (const s of sources) {
+    const amounts = await Promise.all(
+      s.c.market.collateralParams.map((_, i) =>
+        client.readContract({
+          address: MIDNIGHT,
+          abi: midnightAbi,
+          functionName: "collateral",
+          args: [s.c.id, user, BigInt(i)],
+        }),
+      ),
+    );
+    s.c.market.collateralParams.forEach(({ token }, i) => {
+      const listed = target.market.collateralParams.some(
+        (p) => p.token === token,
+      );
+      if (amounts[i] > 0n && i !== s.c.collateralIndex && !listed)
+        throw new Error(
+          `${s.loan.symbol} position also holds collateral ${token}, which the target market does not list`,
+        );
+    });
+  }
   const slippage = Number(opts.slippage);
   if (!(slippage >= 0 && slippage <= 5))
     throw new Error("--slippage must be between 0 and 5 (percent)");
-  const swapQuote = await quoteSwap(
-    client,
-    mergeToken,
-    params.token,
-    other.pos.collateral,
-    SWAP_POOL_FEE,
-  );
+  const swapQuote =
+    other.pos.collateral > 0n
+      ? await quoteSwap(
+          client,
+          mergeToken,
+          params.token,
+          other.pos.collateral,
+          SWAP_POOL_FEE,
+        )
+      : 0n;
   const minSwapOut =
     (swapQuote * BigInt(10_000 - Math.round(slippage * 100))) / 10_000n;
 
@@ -1078,7 +1103,8 @@ async function consolidate(client: PublicClient, sender: Sender) {
 
   const plan = () =>
     planConsolidation(client, user, loan, merge, fromMaturity, target);
-  printConsolidationPlan(loan, merge, await plan());
+  const confirmed = await plan();
+  printConsolidationPlan(loan, merge, confirmed);
   console.log(
     `  Consolidation callback: ${consolidator} (matches the local build)`,
   );
@@ -1101,6 +1127,9 @@ async function consolidate(client: PublicClient, sender: Sender) {
   }
 
   const fresh = await plan();
+  // Never accept a lower swap minimum than the plan you confirmed.
+  if (fresh.minSwapOut < confirmed.minSwapOut)
+    fresh.minSwapOut = confirmed.minSwapOut;
   console.log(
     `\nFresh quote: ${pct(fresh.apr)} APR, borrow ${usd(fresh.debt)} USDC, owe ${usd(fresh.units)} USDC at ${isoDate(target.market.maturity)}, ` +
       `swap minimum ${formatUnits(fresh.minSwapOut, loan.decimals, 8)} ${loan.symbol}`,

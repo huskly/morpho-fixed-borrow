@@ -3,6 +3,7 @@ import {
   encodeAbiParameters,
   encodeDeployData,
   getAddress,
+  pad,
   parseAbi,
   type Address,
   type Hex,
@@ -21,6 +22,7 @@ export const consolidatorAbi = parseAbi([
   "error SameMarket()",
   "error InsufficientProceeds()",
   "error SlippageExceeded()",
+  "error PartialSwap()",
   "error TokenCallFailed()",
 ]);
 
@@ -83,6 +85,23 @@ export async function verifyConsolidator(
     throw new Error(
       `${address} does not match the local build of MidnightConsolidateCallback`,
     );
+  // The getters below read one copy of each immutable; every copy must hold the same, expected address.
+  const wired = new Set(
+    [MIDNIGHT, SWAP_ROUTER].map((a) =>
+      pad(a, { size: 32 }).slice(2).toLowerCase(),
+    ),
+  );
+  for (const refs of Object.values(immutableReferences)) {
+    const values = new Set(
+      refs.map(({ start, length }) =>
+        code.slice(2 + 2 * start, 2 + 2 * (start + length)),
+      ),
+    );
+    if (values.size !== 1 || !wired.has([...values][0]))
+      throw new Error(
+        `${address} embeds addresses other than Midnight and SwapRouter02`,
+      );
+  }
   const [midnight, router] = await Promise.all([
     client.readContract({
       address,
