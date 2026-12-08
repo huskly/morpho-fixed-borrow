@@ -219,6 +219,19 @@ Rehearse a roll into a later market that uses the reviewed oracle on a fork befo
 LOAN=wsteth MATURITY=2026-12-25 ROLL_MATURITY=2027-01-29 npm run test:fork
 ```
 
+## Consolidation callback (work in progress)
+
+`contracts/` holds `MidnightConsolidateCallback`, an unaudited taker callback for `Midnight.take()`. In one
+transaction it repays one or more source Midnight loans in full from the new borrow, moves all their collateral to the
+target market, and swaps collateral the target does not list (for example WBTC into cbBTC) through one Uniswap v3
+pool via SwapRouter02. The swap must return at least `minSwapOut`, or the whole take reverts. Surplus proceeds go back
+to the borrower. It is not deployed and the CLI does not use it yet.
+
+```sh
+cd contracts
+forge test -vv   # mainnet fork (ETH_RPC_URL, default public RPC), synthetic borrower and lender
+```
+
 ## Local CI checks
 
 GitHub Actions runs on pushes and pull requests with Node 24. Run the same offline checks locally:
