@@ -11,6 +11,7 @@ import {
   type PublicClient,
 } from "viem";
 import { blueAbi, callbackAbi, erc20Abi, midnightAbi } from "./abi.ts";
+import { consolidatorAbi } from "./consolidator.ts";
 
 export type SignerOptions =
   { kind: "trezor"; hdPath?: string } | { kind: "unlocked" };
@@ -22,7 +23,13 @@ export type Sender = {
   yes: boolean;
 };
 
-const errorAbis: Abi[] = [midnightAbi, callbackAbi, blueAbi, erc20Abi];
+const errorAbis: Abi[] = [
+  midnightAbi,
+  callbackAbi,
+  consolidatorAbi,
+  blueAbi,
+  erc20Abi,
+];
 
 function run(
   cmd: string,
@@ -120,7 +127,7 @@ let lastSentBlock = 0n;
 async function simulate(
   client: PublicClient,
   from: Address,
-  to: Address,
+  to: Address | undefined,
   data: Hex,
 ): Promise<void> {
   for (let attempt = 1; ; attempt++) {
@@ -141,15 +148,16 @@ async function simulate(
 }
 
 // Simulates the call from the user's address, then (after confirmation) signs and sends it with `cast send`.
+// Without `to`, `data` is contract creation code and the new contract's address is returned.
 export async function send(
   client: PublicClient,
   sender: Sender,
   label: string,
-  to: Address,
+  to: Address | undefined,
   data: Hex,
-): Promise<void> {
+): Promise<Address | undefined> {
   console.log(`\n--- ${label}`);
-  console.log(`to:   ${to}`);
+  console.log(`to:   ${to ?? "(contract creation)"}`);
   console.log(`data: ${data}`);
   try {
     await simulate(client, sender.from, to, data);
@@ -170,16 +178,19 @@ export async function send(
     "--rpc-url",
     sender.rpcUrl,
     ...signerArgs(sender.signer, sender.from),
-    to,
-    data,
+    ...(to ? [to, data] : ["--create", data]),
   ]);
   const receipt = JSON.parse(out) as {
     status: string;
     transactionHash: Hex;
     blockNumber: string | number;
+    contractAddress?: Address | null;
   };
   if (receipt.status !== "0x1" && receipt.status !== "1")
     throw new Error(`Transaction ${receipt.transactionHash} reverted`);
   lastSentBlock = BigInt(receipt.blockNumber);
   console.log(`sent: ${receipt.transactionHash}`);
+  return receipt.contractAddress
+    ? getAddress(receipt.contractAddress)
+    : undefined;
 }
