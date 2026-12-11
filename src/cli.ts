@@ -273,7 +273,10 @@ async function quote(client: PublicClient, user: Address) {
     blue.marketParams,
     opts.market as Hex | undefined,
   )) {
-    const offers = c.bestBidTick === null ? [] : await quoteBorrow(c.id, size);
+    const offers =
+      c.bidAssets === 0n
+        ? []
+        : await quoteBorrow(c.id, size < c.bidAssets ? size : c.bidAssets);
     if (!offers.length) {
       console.log(`  ${isoDate(c.market.maturity)}  no offers  (${c.id})`);
       continue;
@@ -918,12 +921,13 @@ async function adviseRolls(client: PublicClient, user: Address) {
       const days = Number(source.market.maturity - now) / 86400;
       const targets: (Target & { id: Hex })[] = [];
       for (const c of mirrors) {
-        if (
-          c.market.maturity <= source.market.maturity ||
-          c.bestBidTick === null
-        )
+        if (c.market.maturity <= source.market.maturity || c.bidAssets === 0n)
           continue;
-        const offers = await quoteBorrow(c.id, debt, 20);
+        const offers = await quoteBorrow(
+          c.id,
+          debt < c.bidAssets ? debt : c.bidAssets,
+          20,
+        );
         if (!offers.length) continue;
         const best = offers[0];
         const sp = await sellerPrice(client, c, tickToPrice(best.offer.tick));

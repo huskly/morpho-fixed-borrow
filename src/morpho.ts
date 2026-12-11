@@ -189,6 +189,7 @@ export type Candidate = {
   market: MidnightMarket;
   collateralIndex: number;
   bestBidTick: bigint | null;
+  bidAssets: bigint; // total bid depth; the quote API rejects requests above it
 };
 
 // Midnight markets that mirror the given Blue market: same loan token, and a collateral slot with the same
@@ -265,6 +266,7 @@ export async function findMirrorMarkets(
       market,
       collateralIndex,
       bestBidTick: book.bids.length ? BigInt(book.bids[0].tick) : null,
+      bidAssets: book.bids.reduce((s, b) => s + BigInt(b.assets), 0n),
     });
   }
   return out;
