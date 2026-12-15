@@ -8,6 +8,29 @@ with a Trezor through Foundry's `cast`:
 3. Inspect positions, quotes and authorizations at any time (`status`, `quote`), and remove the authorizations when
    done (`revoke`).
 
+## Midnight to Blue
+
+Preview a full migration to the configured variable-rate market (no existing Blue debt):
+
+```sh
+node src/cli.ts to-blue --loan cbbtc --from-maturity YYYY-MM-DD
+```
+
+Use `--market` to disambiguate positions. Review the destination oracle, liquidity, health factor and estimated
+post-borrow APY. Rates are variable, not capped. Moving early pays the full Midnight debt and starts Blue interest immediately.
+Add `--execute` only after review. Complete before maturity. No lender offer or upfront USDC is needed.
+
+The [Ethereum BlueFallbackRolling](https://docs.morpho.org/developers/midnight/concepts/rolling-loans/)
+contract is `0x6910E21c20a09BB3a2026a24585aF1E63d769fe6`. Expect seven transactions per position:
+authorize on both protocols, enable the configuration, roll, disable the configuration, revoke both permissions.
+Only the roll is atomic. **Enabling the configuration commits you to the move**: anyone can trigger the full roll
+for zero incentive during the 15-minute window, even if you decline the next signature. No partial roll is allowed.
+
+If interrupted, inspect `status` before retrying. Use `node src/cli.ts revoke-roller` for remaining roller permissions;
+this does not erase configurations. Wait for any previous window to expire before reauthorizing. Verify both positions.
+For a local Anvil rehearsal with eligible positions in all configured markets, export `ETH_FROM` and `MATURITY` and run
+`node --test test/to-blue.fork.test.ts`.
+
 ## How it works
 
 Both moves are a single `Midnight.take()` on a lender's bid (a fixed-rate borrow), with an audited, immutable Tenor

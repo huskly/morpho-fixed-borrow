@@ -58,9 +58,12 @@ import {
 } from "./morpho.ts";
 import { checkSigner, confirm, send, type Sender } from "./send.ts";
 
+import { permissions, revokeRoller, toBlue } from "./to-blue.ts";
 const USAGE = `Usage: morpho-fixed-borrow <command> [options]
 
 Commands:
+  to-blue --loan L --from-maturity YYYY-MM-DD [--execute] (default: preview)
+  revoke-roller                Remove both BlueFallbackRolling authorizations
   status                       Blue loans, Midnight positions and callback authorizations
   quote    --loan L            Fixed borrow rates for every maturity mirroring the Blue market
   migrate  --loan L --maturity YYYY-MM-DD --max-rate PCT [--amount USDC] [--buffer USDC]
@@ -111,6 +114,7 @@ const { positionals, values: opts } = parseArgs({
     "rpc-url": { type: "string" },
     signer: { type: "string", default: "trezor" },
     "hd-path": { type: "string" },
+    execute: { type: "boolean", default: false },
     yes: { type: "boolean", default: false },
     help: { type: "boolean", default: false },
   },
@@ -1371,7 +1375,38 @@ async function main() {
   await verifyDeployment(client);
 
   switch (command) {
+    case "to-blue": {
+      const user = sender.from,
+        loan = loanArg(),
+        maturity = required("from-maturity");
+      const blue = await readBlue(client, loan.blueMarketId, user);
+      // Several markets can share a maturity, so pick the one holding this account's debt.
+      const withDebt = [];
+      for (const c of await findMirrorMarkets(
+        blue.marketParams,
+        opts.market as Hex | undefined,
+      )) {
+        if (isoDate(c.market.maturity) !== maturity) continue;
+        const pos = await readMidnightPosition(client, c, user);
+        if (pos.debt > 0n) withDebt.push({ c, pos });
+      }
+      if (!withDebt.length)
+        return console.log(
+          `No ${loan.symbol}/USDC Midnight debt maturing ${maturity}.`,
+        );
+      if (withDebt.length > 1)
+        throw new Error(
+          `debt on several ${maturity} markets; pass --market: ${withDebt.map(({ c }) => c.id).join(", ")}`,
+        );
+      return toBlue(client, sender, loan, withDebt[0].c, !!opts.execute);
+    }
+    case "revoke-roller":
+      return revokeRoller(client, sender);
     case "status":
+      console.log(
+        "BlueFallbackRolling permissions [Blue, Midnight]:",
+        await permissions(client, sender.from),
+      );
       return status(client, sender.from);
     case "quote":
       return quote(client, sender.from);
