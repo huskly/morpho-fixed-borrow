@@ -53,6 +53,27 @@ export function unitsForExactAssets(
   return (assets * WAD + sellerPrice - 1n) / sellerPrice;
 }
 
+// Prefer the lowest APR that fills the request. If none fits, report the
+// largest partial capacity for advice; execution still checks the unit limit.
+export function selectRollOffer<
+  T extends { offer: { tick: bigint }; units: bigint },
+>(offers: readonly T[], amount: bigint, settlementFee: bigint) {
+  let selected: { best: T; price: bigint; capacity: bigint } | undefined;
+  for (const best of offers) {
+    const price = tickToPrice(best.offer.tick) - settlementFee;
+    if (price <= 0n) continue;
+    const capacity = sellerAssetsForUnits(best.units, price);
+    if (
+      !selected ||
+      (selected.capacity < amount
+        ? capacity > selected.capacity
+        : capacity >= amount && price > selected.price)
+    )
+      selected = { best, price, capacity };
+  }
+  return selected;
+}
+
 export function sellerAssetsForUnits(
   units: bigint,
   sellerPrice: bigint,

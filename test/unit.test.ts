@@ -4,6 +4,7 @@ import {
   formatUnits,
   parseUnits,
   priceToApr,
+  selectRollOffer,
   sellerAssetsForUnits,
   tickToPrice,
   unitsForAssets,
@@ -22,6 +23,31 @@ import {
   evaluate,
   type Target,
 } from "../src/advise.ts";
+
+test("roll skips dust and chooses the cheapest full fill after fees", () => {
+  const dust = { offer: { tick: 4452n }, units: 1n };
+  const exact = { offer: { tick: 4448n }, units: 10000n };
+  const large = { offer: { tick: 4436n }, units: 20000n };
+  const amount = sellerAssetsForUnits(
+    exact.units,
+    tickToPrice(exact.offer.tick),
+  );
+  const offers = [dust, large, exact];
+  assert.equal(selectRollOffer(offers, amount, 0n)?.best, exact);
+  const fee = 10n ** 15n;
+  const selected = selectRollOffer(offers, amount, fee);
+  assert.equal(selected?.best, large);
+  assert.equal(selected?.price, tickToPrice(large.offer.tick) - fee);
+});
+
+test("roll reports largest partial fill without combining offers", () => {
+  const small = { offer: { tick: 4452n }, units: 400n };
+  const larger = { offer: { tick: 4448n }, units: 800n };
+  const selected = selectRollOffer([small, larger], 1000n, 0n);
+  assert.equal(selected?.best, larger);
+  assert.ok(selected && selected.capacity < 1000n);
+  assert.equal(selectRollOffer([], 1000n, 0n), undefined);
+});
 
 // (tick, price) pairs taken from live Morpho API order books on 2026-11-03.
 const TICK_PRICES: [bigint, bigint][] = [

@@ -38,6 +38,7 @@ import {
   maxDebt,
   parseUnits,
   priceToApr,
+  selectRollOffer,
   sellerAssetsForUnits,
   tickToPrice,
   unitsForAssets,
@@ -804,9 +805,9 @@ async function planRoll(
     }
   });
 
-  const [best] = await quoteBorrow(target.id, amount);
-  if (!best) throw new Error("no lender offers on the target market");
-  const sp = await sellerPrice(client, target, tickToPrice(best.offer.tick));
+  const quote = await quoteRoll(client, target, amount);
+  if (!quote) throw new Error("no lender offers on the target market");
+  const { best, sp } = quote;
   const units = unitsForExactAssets(amount, sp.price);
   if (sellerAssetsForUnits(units, sp.price) !== amount)
     throw new Error("could not size the take to repay the source exactly");
@@ -1185,6 +1186,25 @@ async function deployConsolidator(client: PublicClient, sender: Sender) {
   );
 }
 
+async function quoteRoll(client: PublicClient, c: Candidate, amount: bigint) {
+  const offers = await quoteBorrow(
+    c.id,
+    amount < c.bidAssets ? amount : c.bidAssets,
+    20,
+  );
+  if (!offers.length) return;
+  // The fee is common to every tick in this market.
+  const { settlementFee, ttm } = await sellerPrice(
+    client,
+    c,
+    tickToPrice(offers[0].offer.tick),
+  );
+  const selected = selectRollOffer(offers, amount, settlementFee);
+  if (!selected) return;
+  const { best, price, capacity } = selected;
+  return { offers, best, capacity, sp: { price, settlementFee, ttm } };
+}
+
 async function adviseRolls(client: PublicClient, user: Address) {
   if (opts.ref !== "7d" && opts.ref !== "1m")
     throw new Error("--ref must be 7d or 1m");
@@ -1215,21 +1235,15 @@ async function adviseRolls(client: PublicClient, user: Address) {
       for (const c of mirrors) {
         if (c.market.maturity <= source.market.maturity || c.bidAssets === 0n)
           continue;
-        const offers = await quoteBorrow(
-          c.id,
-          debt < c.bidAssets ? debt : c.bidAssets,
-          20,
-        );
-        if (!offers.length) continue;
-        const best = offers[0];
-        const sp = await sellerPrice(client, c, tickToPrice(best.offer.tick));
+        const quote = await quoteRoll(client, c, debt);
+        if (!quote) continue;
+        const { best, sp, offers, capacity } = quote;
         targets.push({
           id: c.id,
           maturity: c.market.maturity,
           apr: priceToApr(sp.price, sp.ttm),
           termDays: Number(sp.ttm) / 86400,
-          coverage:
-            Number(sellerAssetsForUnits(best.units, sp.price)) / Number(debt),
+          coverage: Number(capacity) / Number(debt),
           lenders: new Set(offers.map((o) => o.offer.maker)).size,
           offerExpiryDays: Number(best.offer.expiry - now) / 86400,
         });
