@@ -165,6 +165,18 @@ import { swapFloor } from "../src/consolidate-to-blue.ts";
 import { BaseError, toFunctionSelector } from "viem";
 import { describeRevert, checkDeadline, readAfterSend } from "../src/send.ts";
 
+test("refreshed quotes must meet the original floor without applying slippage twice", () => {
+  const approved = swapFloor(10000n, "0.3");
+  assert.equal(approved, 9970n);
+  for (const quote of [9999n, approved, 10010n]) {
+    assert.equal(swapFloor(quote, "0.3", approved), approved);
+  }
+  assert.throws(
+    () => swapFloor(approved - 1n, "0.3", approved),
+    /below approved minimum/,
+  );
+});
+
 test("Blue callback errors are readable without a Forge artifact", () => {
   for (const name of ["InvalidCallback", "NotOwner", "UnsafeOperation"]) {
     const err = Object.assign(new BaseError("simulation failed"), {

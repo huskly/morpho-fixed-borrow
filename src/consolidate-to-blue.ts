@@ -21,7 +21,16 @@ import {
   type Sender,
 } from "./send.ts";
 
-export function swapFloor(quote: bigint, percent: string) {
+export function swapFloor(
+  quote: bigint,
+  percent: string,
+  approvedMin?: bigint,
+) {
+  if (approvedMin !== undefined) {
+    if (quote < approvedMin)
+      throw Error("Swap quote below approved minimum; review a new preview");
+    return approvedMin;
+  }
   if (!/^\d+(?:\.\d{1,2})?$/.test(percent)) throw Error("Invalid slippage");
   const bps = parseUnits(percent, 2);
   if (bps > 500n) throw Error("Slippage exceeds 5%");
@@ -68,6 +77,7 @@ export async function previewBlue(
   user: Address,
   maturity: string,
   slippage: string,
+  approved?: { minOut: bigint; deadline: bigint },
 ) {
   const { number: blockNumber, timestamp } = await client.getBlock();
   const { sources, b, input } = await positions(
@@ -120,7 +130,7 @@ export async function previewBlue(
     throw Error(
       "Insufficient Blue liquidity for simultaneous flash loan and borrow",
     );
-  const minOut = swapFloor(quote, slippage);
+  const minOut = swapFloor(quote, slippage, approved?.minOut);
   const capacity = (out: bigint) =>
     limit(b.collateral + c.collateral + out, price, p.lltv);
   if (capacity(minOut) <= maxDebt)
@@ -128,11 +138,13 @@ export async function previewBlue(
   const hf = (out: bigint) =>
     (Number(capacity(out)) / Number(maxDebt)).toFixed(3);
   const rate = await postBorrowRate(client, p, market, payoff, blockNumber);
-  const deadline = timestamp + 900n < expiry ? timestamp + 900n : expiry - 1n;
+  const deadline =
+    approved?.deadline ??
+    (timestamp + 900n < expiry ? timestamp + 900n : expiry - 1n);
   console.log(`Blue refinance at block ${blockNumber}, deadline ${new Date(Number(deadline) * 1000).toISOString()}
 Repay ${maturity} at face value: WBTC ${usd(w.debt)} + cbBTC ${usd(c.debt)} = ${usd(payoff)} USDC. Variable interest starts immediately.
 Debt cap incl. rounding: ${usd(maxDebt)} USDC. Existing Blue collateral ${btc(b.collateral)} cbBTC.
-Swap ${btc(w.collateral)} WBTC for ~${btc(quote)} cbBTC (${(Number(quote) / Number(w.collateral)).toFixed(8)} cbBTC/WBTC); minimum ${btc(minOut)} cbBTC (${slippage}% below quote, not parity).
+Swap ${btc(w.collateral)} WBTC for ~${btc(quote)} cbBTC (${(Number(quote) / Number(w.collateral)).toFixed(8)} cbBTC/WBTC); minimum ${btc(minOut)} cbBTC (${slippage}% below original quote, not parity).
 Supply ${btc(c.collateral)} cbBTC plus swap output. HF ${hf(quote)}, minimum-output HF ${hf(minOut)}.
 Blue ${target}, oracle ${p.oracle}, available ${usd(supply - borrowed)} USDC.
 Estimated utilization ${((100 * Number(borrowed + payoff)) / Number(supply)).toFixed(2)}%, variable APY ${(100 * Math.expm1((Number(rate) * 31536000) / 1e18)).toFixed(2)}% (uncapped).`);
@@ -226,10 +238,9 @@ export async function consolidateBlue(
         pendingGrant = undefined;
         grants.push(i);
       }
-    const fresh = await previewBlue(client, user, maturity, slippage);
+    const fresh = await previewBlue(client, user, maturity, slippage, op);
     checkDeadline(op.deadline, (await client.getBlock()).timestamp);
     if (
-      fresh.minOut < op.minOut ||
       fresh.previousCollateral !== op.previousCollateral ||
       fresh.sources.some(
         (s, i) =>
