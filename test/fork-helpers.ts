@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { createServer } from "node:net";
 import { after, before } from "node:test";
 import { promisify } from "node:util";
 import {
@@ -83,6 +84,12 @@ export async function fundUsdc(amount: bigint) {
 export function useAnvilFork() {
   let anvil: ChildProcess;
   before(async () => {
+    // Refuse to impersonate on an existing node that happens to be on the test port.
+    await new Promise<void>((resolve, reject) => {
+      const probe = createServer();
+      probe.once("error", reject);
+      probe.listen(PORT, "127.0.0.1", () => probe.close(() => resolve()));
+    });
     anvil = spawn(
       "anvil",
       [
@@ -97,7 +104,20 @@ export function useAnvilFork() {
     );
     for (let i = 0; i < 100; i++) {
       try {
+        if (anvil.exitCode !== null) throw Error("Anvil exited");
         await client.getBlockNumber();
+        const response = await fetch(LOCAL, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "anvil_nodeInfo",
+            params: [],
+          }),
+        });
+        if (!(await response.json()).result || anvil.exitCode !== null)
+          throw Error("Expected Anvil");
         return;
       } catch {
         await new Promise((r) => setTimeout(r, 200));

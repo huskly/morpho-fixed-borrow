@@ -13,6 +13,7 @@ import {
   oraclePrice,
   readBlue,
   readMidnightPosition,
+  type BlueMarketParams,
   type Candidate,
 } from "./morpho.ts";
 import { checkSigner, confirm, send, type Sender } from "./send.ts";
@@ -47,43 +48,51 @@ const rollAbi = [
   },
 ] as const;
 
-export async function permissions(client: PublicClient, user: Address) {
+export async function permissions(
+  client: PublicClient,
+  user: Address,
+  operator: Address = roller,
+  blockNumber?: bigint,
+) {
   return Promise.all([
     client.readContract({
+      blockNumber,
       address: MORPHO_BLUE,
       abi: blueAbi,
       functionName: "isAuthorized",
-      args: [user, roller],
+      args: [user, operator],
     }),
     client.readContract({
+      blockNumber,
       address: MIDNIGHT,
       abi: midnightAbi,
       functionName: "isAuthorized",
-      args: [user, roller],
+      args: [user, operator],
     }),
   ]);
 }
-async function authorize(
+export async function authorize(
   client: PublicClient,
   sender: Sender,
   blue: boolean,
   on: boolean,
+  operator: Address = roller,
 ) {
   const data = blue
     ? encodeFunctionData({
         abi: blueAbi,
         functionName: "setAuthorization",
-        args: [roller, on],
+        args: [operator, on],
       })
     : encodeFunctionData({
         abi: midnightAbi,
         functionName: "setIsAuthorized",
-        args: [roller, on, sender.from],
+        args: [operator, on, sender.from],
       });
   await send(
     client,
     sender,
-    `${on ? "Authorize" : "Revoke"} BlueFallbackRolling on ${blue ? "Blue" : "Midnight"}`,
+    `${on ? "Authorize" : "Revoke"} ${operator} on ${blue ? "Blue" : "Midnight"}`,
     blue ? MORPHO_BLUE : MIDNIGHT,
     data,
   );
@@ -136,17 +145,7 @@ export async function toBlue(
     p.lltv,
   );
   if (limit <= pos.debt) throw Error("Unhealthy destination");
-  const rate = await client.readContract({
-    address: p.irm,
-    abi: parseAbi([
-      "function borrowRateView((address loanToken,address collateralToken,address oracle,address irm,uint256 lltv),(uint128,uint128,uint128,uint128,uint128,uint128)) view returns (uint256)",
-    ]),
-    functionName: "borrowRateView",
-    args: [
-      p,
-      [supply, market[1], borrowed + pos.debt, market[3], market[4], market[5]],
-    ],
-  });
+  const rate = await postBorrowRate(client, p, market, pos.debt);
   console.log(
     `Midnight ${c.id} -> Blue ${id}: ${formatUnits(pos.debt, 6, 6)} USDC against ${formatUnits(pos.collateral, loan.decimals, loan.decimals)} ${loan.symbol}. Blue oracle ${p.oracle}. Available ${formatUnits(supply - borrowed, 6)} USDC. Estimated HF ${(Number(limit) / Number(pos.debt)).toFixed(3)}, utilization ${((100 * Number(borrowed + pos.debt)) / Number(supply)).toFixed(2)}%, variable APY ${(100 * Math.expm1((Number(rate) * 31536000) / 1e18)).toFixed(2)}% (not capped).`,
   );
@@ -205,4 +204,26 @@ export async function toBlue(
   )
     throw Error("Unexpected post-roll balances; inspect status");
   console.log("Full migration verified");
+}
+
+export async function postBorrowRate(
+  client: PublicClient,
+  p: BlueMarketParams,
+  market: readonly [bigint, bigint, bigint, bigint, bigint, bigint],
+  amount: bigint,
+  blockNumber?: bigint,
+) {
+  const [supply, , borrowed] = market;
+  return client.readContract({
+    blockNumber,
+    address: p.irm,
+    abi: parseAbi([
+      "function borrowRateView((address loanToken,address collateralToken,address oracle,address irm,uint256 lltv),(uint128,uint128,uint128,uint128,uint128,uint128)) view returns (uint256)",
+    ]),
+    functionName: "borrowRateView",
+    args: [
+      p,
+      [supply, market[1], borrowed + amount, market[3], market[4], market[5]],
+    ],
+  });
 }

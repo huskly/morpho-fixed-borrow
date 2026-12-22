@@ -269,6 +269,46 @@ cd contracts && forge build && forge test -vv   # contract tests, synthetic posi
 npm run test:fork:consolidate                   # CLI rehearsal with your positions (FORK_ACCOUNT/ETH_FROM) on anvil
 ```
 
+## Consolidate Midnight WBTC and cbBTC to variable-rate Blue (unaudited)
+
+Both USDC loans must have the same unexpired maturity, no additional active collateral and no existing cbBTC Blue debt.
+The owner-only contract flash-borrows the payoff, closes both loans at face value, swaps WBTC through Uniswap v3
+(0.01%), supplies the combined cbBTC on Blue and borrows the payoff to return the flash loan. Only the refinance is
+atomic. Variable interest starts immediately. This does **not** lock a new fixed rate or guarantee a later migration.
+
+Use Ethereum RPC, not Morpho's API. Set `ETH_FROM` and optionally `HD_PATH` in your local `.env`.
+These are public Ethereum market IDs for the **December 25, 2026** example only. Check them against your positions.
+
+```sh
+export WBTC_MIDNIGHT_ID=0x3323abf2d2a3ec804f46552db920d900bb9c7ffd3f48143ab879a918fd6c0977
+export CBBTC_MIDNIGHT_ID=0xcf447db8cff164867b02edbf7ee7af06d241d4f3a44b34d6e3a3ea872ddea5d6
+# Required only by the fork test to verify that this position is untouched:
+export WSTETH_MIDNIGHT_ID=0x20db6336fa557dab4d29e3d6c3eaca63d99911b8d9106c4642c165b054ce4f03
+node src/cli.ts consolidate-to-blue --from-maturity 2026-12-25 --slippage 0.3
+(cd contracts && forge build && forge test -vv)
+npm run test:fork:blue
+```
+
+The fork test uses Anvil and `FORK_ACCOUNT` or `ETH_FROM`. Keep its output private. For other dates set `MATURITY`
+for the test and pass the corresponding date to the CLI. Do not proceed on a failed or skipped rehearsal.
+Review the entire quote, absolute cbBTC floor against independent pricing (slippage is relative to the quote, **not**
+parity), oracle, health at minimum output, liquidity and uncapped estimated APY. Debt at origination is capped at
+payoff plus one micro-USDC for rounding. The signed deadline is 15 minutes or one second before maturity, whichever
+comes first. Allow ample time for signing and recovery before maturity.
+
+**Live actions, only after independent contract review and explicit hardware-wallet confirmation:**
+
+1. `node src/cli.ts deploy-blue-consolidator --execute` deploys from the owner. Save the printed `BLUE_CONSOLIDATOR`
+   in `.env`. Keep the exact local build for bytecode verification.
+2. `node src/cli.ts consolidate-to-blue --from-maturity 2026-12-25 --slippage 0.3 --execute` requests any missing
+   operator permissions on Blue and Midnight, then the refinance, then revocations of newly granted permissions.
+   Permissions are broad and separate from the refinance. Review each Trezor prompt. Reject unexpected recipients.
+3. On interruption **check pending receipts before retrying**. Use `node src/cli.ts blue-consolidation-status --from-maturity 2026-12-25`
+   for RPC-only balances and operator flags. A verification failure does not mean the refinance reverted.
+   For each outstanding new grant run `node src/cli.ts revoke-blue-consolidator --protocol blue` or
+   `node src/cli.ts revoke-blue-consolidator --protocol midnight` with the same `BLUE_CONSOLIDATOR`. Recheck flags.
+   This targeted recovery does not use order books or require active source loans.
+
 ## Local CI checks
 
 GitHub Actions runs on pushes and pull requests with Node 24. Run the same offline checks locally:

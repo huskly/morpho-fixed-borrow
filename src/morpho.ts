@@ -33,21 +33,25 @@ export async function readBlue(
   client: PublicClient,
   marketId: Hex,
   user: Address,
+  blockNumber?: bigint,
 ) {
   const [params, position, market] = await Promise.all([
     client.readContract({
+      blockNumber,
       address: MORPHO_BLUE,
       abi: blueAbi,
       functionName: "idToMarketParams",
       args: [marketId],
     }),
     client.readContract({
+      blockNumber,
       address: MORPHO_BLUE,
       abi: blueAbi,
       functionName: "position",
       args: [marketId, user],
     }),
     client.readContract({
+      blockNumber,
       address: MORPHO_BLUE,
       abi: blueAbi,
       functionName: "market",
@@ -424,8 +428,10 @@ export async function readMidnightPosition(
 export async function oraclePrice(
   client: PublicClient,
   oracle: Address,
+  blockNumber?: bigint,
 ): Promise<bigint> {
   return client.readContract({
+    blockNumber,
     address: oracle,
     abi: oracleAbi,
     functionName: "price",

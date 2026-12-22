@@ -19,7 +19,7 @@ contract AcceptAllRatifier is IRatifier {
 
 /// Mainnet-fork test with a synthetic borrower and lender: opens a WBTC and a cbBTC position maturing 2026-12-25,
 /// then consolidates both into the cbBTC market maturing 2027-03-26 in one take().
-contract MidnightConsolidateCallbackTest is Test {
+abstract contract MidnightFixture is Test {
     IMidnight constant MIDNIGHT = IMidnight(0x471686c42792F93528B000beF54bC10E3aa2045f);
     ISwapRouter02 constant ROUTER = ISwapRouter02(0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45);
     address constant USDC = 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48;
@@ -41,7 +41,7 @@ contract MidnightConsolidateCallbackTest is Test {
     Market cbbtcDec;
     Market cbbtcMar;
 
-    function setUp() public {
+    function setUp() public virtual {
         vm.createSelectFork(vm.envOr("ETH_RPC_URL", string("https://ethereum-rpc.publicnode.com")));
         callback = new MidnightConsolidateCallback(MIDNIGHT, ROUTER);
         ratifier = address(new AcceptAllRatifier());
@@ -67,54 +67,6 @@ contract MidnightConsolidateCallbackTest is Test {
         MIDNIGHT.take(_bid(cbbtcDec, 1), "", 30_000e6, borrower, borrower, address(0), "");
         MIDNIGHT.setIsAuthorized(address(callback), true, borrower);
         vm.stopPrank();
-    }
-
-    function testConsolidatesBothLoansIntoOneCbbtcPosition() public {
-        uint256 debts = _debt(wbtcDec) + _debt(cbbtcDec);
-        // Borrows ~4% more than needed at price ~0.987; the callback returns the surplus to the borrower.
-        uint256 units = debts * 1050 / 1000;
-        uint256 usdcBefore = IERC20(USDC).balanceOf(borrower);
-
-        vm.prank(borrower);
-        (, uint256 proceeds) =
-            MIDNIGHT.take(_bid(cbbtcMar, 2), "", units, borrower, address(callback), address(callback), _data(1.99e8));
-
-        assertEq(_debt(wbtcDec), 0);
-        assertEq(_debt(cbbtcDec), 0);
-        assertEq(_collateral(wbtcDec, 0), 0);
-        assertEq(_collateral(cbbtcDec, 1), 0);
-        assertEq(_debt(cbbtcMar), units);
-        assertGe(_collateral(cbbtcMar, 1), 1e8 + 1.99e8);
-        assertEq(IERC20(USDC).balanceOf(borrower) - usdcBefore, proceeds - debts);
-        assertEq(IERC20(USDC).balanceOf(address(callback)), 0);
-        assertEq(IERC20(WBTC).balanceOf(address(callback)), 0);
-        assertEq(IERC20(CBBTC).balanceOf(address(callback)), 0);
-    }
-
-    function testRevertsWhenSwapReturnsLessThanMinimum() public {
-        uint256 units = (_debt(wbtcDec) + _debt(cbbtcDec)) * 1050 / 1000;
-        vm.prank(borrower);
-        vm.expectRevert(MidnightConsolidateCallback.SlippageExceeded.selector);
-        MIDNIGHT.take(_bid(cbbtcMar, 2), "", units, borrower, address(callback), address(callback), _data(2.01e8));
-    }
-
-    function testRevertsWhenProceedsDoNotCoverDebts() public {
-        uint256 units = _debt(wbtcDec) + _debt(cbbtcDec);
-        vm.prank(borrower);
-        vm.expectRevert(MidnightConsolidateCallback.InsufficientProceeds.selector);
-        MIDNIGHT.take(_bid(cbbtcMar, 2), "", units, borrower, address(callback), address(callback), _data(1.99e8));
-    }
-
-    function testOnlyMidnightCanCall() public {
-        vm.expectRevert(MidnightConsolidateCallback.OnlyMidnight.selector);
-        callback.onSell(bytes32(0), cbbtcMar, 0, 0, 0, borrower, address(callback), _data(0));
-    }
-
-    function _data(uint256 minSwapOut) internal view returns (bytes memory) {
-        Market[] memory sources = new Market[](2);
-        sources[0] = wbtcDec;
-        sources[1] = cbbtcDec;
-        return abi.encode(MidnightConsolidateCallback.CallbackData(sources, 1, 100, minSwapOut));
     }
 
     function _bid(Market memory market, uint256 group) internal view returns (Offer memory) {
@@ -166,5 +118,55 @@ contract MidnightConsolidateCallbackTest is Test {
         }
         m.maturity = maturity;
         m.rcfThreshold = 300000000000;
+    }
+}
+
+contract MidnightConsolidateCallbackTest is MidnightFixture {
+    function testConsolidatesBothLoansIntoOneCbbtcPosition() public {
+        uint256 debts = _debt(wbtcDec) + _debt(cbbtcDec);
+        // Borrows ~4% more than needed at price ~0.987; the callback returns the surplus to the borrower.
+        uint256 units = debts * 1050 / 1000;
+        uint256 usdcBefore = IERC20(USDC).balanceOf(borrower);
+
+        vm.prank(borrower);
+        (, uint256 proceeds) =
+            MIDNIGHT.take(_bid(cbbtcMar, 2), "", units, borrower, address(callback), address(callback), _data(1.99e8));
+
+        assertEq(_debt(wbtcDec), 0);
+        assertEq(_debt(cbbtcDec), 0);
+        assertEq(_collateral(wbtcDec, 0), 0);
+        assertEq(_collateral(cbbtcDec, 1), 0);
+        assertEq(_debt(cbbtcMar), units);
+        assertGe(_collateral(cbbtcMar, 1), 1e8 + 1.99e8);
+        assertEq(IERC20(USDC).balanceOf(borrower) - usdcBefore, proceeds - debts);
+        assertEq(IERC20(USDC).balanceOf(address(callback)), 0);
+        assertEq(IERC20(WBTC).balanceOf(address(callback)), 0);
+        assertEq(IERC20(CBBTC).balanceOf(address(callback)), 0);
+    }
+
+    function testRevertsWhenSwapReturnsLessThanMinimum() public {
+        uint256 units = (_debt(wbtcDec) + _debt(cbbtcDec)) * 1050 / 1000;
+        vm.prank(borrower);
+        vm.expectRevert(MidnightConsolidateCallback.SlippageExceeded.selector);
+        MIDNIGHT.take(_bid(cbbtcMar, 2), "", units, borrower, address(callback), address(callback), _data(2.01e8));
+    }
+
+    function testRevertsWhenProceedsDoNotCoverDebts() public {
+        uint256 units = _debt(wbtcDec) + _debt(cbbtcDec);
+        vm.prank(borrower);
+        vm.expectRevert(MidnightConsolidateCallback.InsufficientProceeds.selector);
+        MIDNIGHT.take(_bid(cbbtcMar, 2), "", units, borrower, address(callback), address(callback), _data(1.99e8));
+    }
+
+    function testOnlyMidnightCanCall() public {
+        vm.expectRevert(MidnightConsolidateCallback.OnlyMidnight.selector);
+        callback.onSell(bytes32(0), cbbtcMar, 0, 0, 0, borrower, address(callback), _data(0));
+    }
+
+    function _data(uint256 minSwapOut) internal view returns (bytes memory) {
+        Market[] memory sources = new Market[](2);
+        sources[0] = wbtcDec;
+        sources[1] = cbbtcDec;
+        return abi.encode(MidnightConsolidateCallback.CallbackData(sources, 1, 100, minSwapOut));
     }
 }

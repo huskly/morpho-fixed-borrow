@@ -60,9 +60,15 @@ import {
 import { checkSigner, confirm, send, type Sender } from "./send.ts";
 
 import { permissions, revokeRoller, toBlue } from "./to-blue.ts";
+import { deployBlue } from "./blue-deployment.ts";
+import { blueStatus, consolidateBlue, recover } from "./consolidate-to-blue.ts";
 const USAGE = `Usage: morpho-fixed-borrow <command> [options]
 
 Commands:
+  consolidate-to-blue --from-maturity YYYY-MM-DD [--slippage PCT] [--execute]
+  blue-consolidation-status --from-maturity YYYY-MM-DD
+  deploy-blue-consolidator --execute
+  revoke-blue-consolidator --protocol blue|midnight
   to-blue --loan L --from-maturity YYYY-MM-DD [--execute] (default: preview)
   revoke-roller                Remove both BlueFallbackRolling authorizations
   status                       Blue loans, Midnight positions and callback authorizations
@@ -100,6 +106,7 @@ Options:
 const { positionals, values: opts } = parseArgs({
   allowPositionals: true,
   options: {
+    protocol: { type: "string" },
     loan: { type: "string" },
     market: { type: "string" },
     maturity: { type: "string" },
@@ -1386,6 +1393,41 @@ async function main() {
   const client = createPublicClient({
     transport: http(rpcUrl),
   }) as PublicClient;
+  if (
+    [
+      "blue-consolidation-status",
+      "consolidate-to-blue",
+      "deploy-blue-consolidator",
+      "revoke-blue-consolidator",
+    ].includes(command)
+  ) {
+    if (BigInt(await client.getChainId()) !== CHAIN_ID)
+      throw Error("Wrong chain");
+    if (sender.signer.kind === "unlocked") {
+      if (
+        !["127.0.0.1", "localhost"].includes(new URL(rpcUrl).hostname) ||
+        !(await client.request({ method: "web3_clientVersion" }))
+          .toLowerCase()
+          .includes("anvil")
+      )
+        throw Error("Local Anvil required");
+    } else if (sender.yes) throw Error("Interactive confirmation required");
+    if (command === "blue-consolidation-status")
+      return blueStatus(client, sender.from, required("from-maturity"));
+    if (command === "deploy-blue-consolidator") {
+      if (!opts.execute) throw Error("Deployment requires --execute");
+      return deployBlue(client, sender);
+    }
+    if (command === "revoke-blue-consolidator")
+      return recover(client, sender, required("protocol"));
+    return consolidateBlue(
+      client,
+      sender,
+      required("from-maturity"),
+      opts.slippage!,
+      !!opts.execute,
+    );
+  }
   await verifyDeployment(client);
 
   switch (command) {

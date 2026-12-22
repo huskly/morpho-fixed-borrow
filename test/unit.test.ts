@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { encodeAbiParameters } from "viem";
+import { decodeSource } from "../src/blue-sources.ts";
 import {
   formatUnits,
   parseUnits,
@@ -12,6 +14,7 @@ import {
 } from "../src/math.ts";
 import { LOANS, WSTETH_BLUE_ORACLE } from "../src/config.ts";
 import {
+  marketAbiParams,
   marketFromApi,
   midnightMarketId,
   matchingCollateralIndex,
@@ -140,12 +143,41 @@ test("midnightMarketId reproduces the API market id", () => {
     enter_gate: "0x0000000000000000000000000000000000000000",
     liquidator_gate: "0x0000000000000000000000000000000000000000",
   });
+  const id = midnightMarketId(market);
+  const code = encodeAbiParameters(marketAbiParams, [market]);
+  assert.deepEqual(decodeSource(id, code), market);
+  assert.throws(() => decodeSource(id, "0x"));
+  assert.throws(() =>
+    decodeSource(
+      id,
+      encodeAbiParameters(marketAbiParams, [
+        { ...market, maturity: market.maturity + 1n },
+      ]),
+    ),
+  );
   assert.equal(
     midnightMarketId(market),
     "0x3323abf2d2a3ec804f46552db920d900bb9c7ffd3f48143ab879a918fd6c0977",
   );
 });
 
+import { swapFloor } from "../src/consolidate-to-blue.ts";
+import { expectedRuntime } from "../src/blue-deployment.ts";
+import { padHex, concatHex, type Hex } from "viem";
+import { USDC } from "../src/config.ts";
+test("swap minimum rounds down and rejects ambiguous percentages", () => {
+  assert.equal(swapFloor(10001n, "0.3"), 9970n);
+  for (const value of ["-1", "5.01", "0.001", "NaN"])
+    assert.throws(() => swapFloor(10000n, value));
+});
+test("deployment binds immutable owner word", () => {
+  assert.equal(
+    expectedRuntime(("0x60" + "00".repeat(32)) as Hex, [1], USDC),
+    concatHex(["0x60", padHex(USDC)]).toLowerCase(),
+  );
+  assert.throws(() => expectedRuntime("0x60", [], USDC));
+  assert.throws(() => expectedRuntime("0x60", [1], USDC));
+});
 test("formatUnits / parseUnits", () => {
   assert.equal(formatUnits(123_456_780_000n, 6), "123,456.78");
   assert.equal(parseUnits("1,000.5", 6), 1_000_500_000n);

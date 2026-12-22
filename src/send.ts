@@ -123,6 +123,7 @@ export function describeRevert(err: unknown): string {
 // has not seen that block yet (e.g. a repay simulated without the approval that was just mined), so simulations
 // are pinned to at least this block and retried briefly.
 let lastSentBlock = 0n;
+export const receiptBlock = () => lastSentBlock;
 
 async function simulate(
   client: PublicClient,

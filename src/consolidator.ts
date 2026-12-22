@@ -157,8 +157,10 @@ export async function quoteSwap(
   tokenOut: Address,
   amountIn: bigint,
   fee: number,
+  blockNumber?: bigint,
 ): Promise<bigint> {
   const { result } = await client.simulateContract({
+    blockNumber,
     address: UNISWAP_QUOTER,
     abi: quoterAbi,
     functionName: "quoteExactInputSingle",
