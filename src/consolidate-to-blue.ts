@@ -16,7 +16,8 @@ import {
   checkSigner,
   confirm,
   send,
-  receiptBlock,
+  readAfterSend,
+  checkDeadline,
   type Sender,
 } from "./send.ts";
 
@@ -182,9 +183,11 @@ export async function recover(
   await checkSigner(sender);
   await authorize(client, sender, isBlue, false, address);
   if (
-    (await permissions(client, sender.from, address, receiptBlock()))[
-      isBlue ? 0 : 1
-    ]
+    (
+      await readAfterSend((block) =>
+        permissions(client, sender.from, address, block),
+      )
+    )[isBlue ? 0 : 1]
   )
     throw Error("Permission still active");
 }
@@ -214,13 +217,17 @@ export async function consolidateBlue(
   );
   await checkSigner(sender);
   const grants: number[] = [];
+  let pendingGrant: number | undefined;
   try {
     for (const i of [0, 1])
       if (!prior[i]) {
+        pendingGrant = i;
         await authorize(client, sender, i === 0, true, address);
+        pendingGrant = undefined;
         grants.push(i);
       }
     const fresh = await previewBlue(client, user, maturity, slippage);
+    checkDeadline(op.deadline, (await client.getBlock()).timestamp);
     if (
       fresh.minOut < op.minOut ||
       fresh.previousCollateral !== op.previousCollateral ||
@@ -247,11 +254,14 @@ export async function consolidateBlue(
       "Refinance both Midnight debts into Blue",
       address,
       data,
+      op.deadline,
     );
     console.log(
       "Refinance mined successfully. Do not retry if verification fails.",
     );
-    const after = await positions(client, user, maturity, receiptBlock());
+    const after = await readAfterSend((block) =>
+      positions(client, user, maturity, block),
+    );
     if (
       after.sources.some((s) => s.debt || s.collateral) ||
       after.b.debt < op.maxDebt - 1n ||
@@ -262,7 +272,33 @@ export async function consolidateBlue(
       throw Error("Unexpected post-refinance state");
     console.log("Refinance verified");
   } finally {
-    const errors = [];
+    // A broadcast can mine even if cast never returned the receipt. Only reconcile
+    // grants we attempted; permissions that predate this run must never be revoked.
+    if (pendingGrant !== undefined) {
+      const index = pendingGrant;
+      const protocol = index === 0 ? "blue" : "midnight";
+      console.error(
+        `Authorization outcome unknown. Recheck pending receipts and ${protocol} permission before retrying. If it lands later, run revoke-blue-consolidator --protocol ${protocol}.`,
+      );
+      try {
+        await readAfterSend(async (block) => {
+          const latest = await client.getBlockNumber({ cacheTime: 0 });
+          const flags = await permissions(
+            client,
+            user,
+            address,
+            latest > block ? latest : block,
+          );
+          if (!flags[index]) throw Error("Grant not visible yet");
+        });
+        grants.push(index);
+      } catch (err) {
+        console.error(
+          "Could not confirm authorization; check again manually.",
+          err,
+        );
+      }
+    }
     for (const i of grants) {
       try {
         await authorize(client, sender, i === 0, false, address);
@@ -272,20 +308,26 @@ export async function consolidateBlue(
           i === 0 ? "blue" : "midnight",
           err,
         );
-        errors.push(err);
+        process.exitCode = 1;
       }
     }
-    if (errors.length) process.exitCode = 1;
     if (grants.length) {
-      const remaining = await permissions(
-        client,
-        user,
-        address,
-        receiptBlock(),
-      );
-      console.log("Final permissions [Blue, Midnight]:", remaining);
-      if (grants.some((i) => remaining[i])) {
-        console.error("Permission still active. Use revoke-blue-consolidator.");
+      try {
+        const remaining = await readAfterSend((block) =>
+          permissions(client, user, address, block),
+        );
+        console.log("Final permissions [Blue, Midnight]:", remaining);
+        if (grants.some((i) => remaining[i])) {
+          console.error(
+            "Permission still active. Use revoke-blue-consolidator.",
+          );
+          process.exitCode = 1;
+        }
+      } catch (err) {
+        console.error(
+          "Cleanup not verified. Check blue-consolidation-status and use revoke-blue-consolidator for outstanding new grants.",
+          err,
+        );
         process.exitCode = 1;
       }
     }

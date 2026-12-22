@@ -2,6 +2,7 @@
 pragma solidity 0.8.34;
 import {MidnightFixture, IERC20} from "./MidnightConsolidateCallback.t.sol";
 import {BlueConsolidator} from "../src/BlueConsolidator.sol";
+import {ISwapRouter02} from "../src/interfaces/ISwapRouter02.sol";
 import {IBlue} from "../src/interfaces/IBlue.sol";
 
 contract BlueConsolidatorTest is MidnightFixture {
@@ -75,7 +76,104 @@ contract BlueConsolidatorTest is MidnightFixture {
         reject(op);
     }
 
-    function testCap() public {
+    function testRoundedDebtAboveCap() public {
+        BlueConsolidator.Operation memory op = operation();
+        uint256 snapshot = vm.snapshotState();
+        vm.prank(borrower);
+        c.execute(op);
+        (, uint128 shares,) = BLUE.position(c.TARGET(), borrower);
+        (,, uint128 assets, uint128 totalShares,,) = BLUE.market(c.TARGET());
+        uint256 denominator = uint256(totalShares) + 1e6;
+        uint256 roundedDebt = (uint256(shares) * (uint256(assets) + 1) + denominator - 1) / denominator;
+        assertEq(roundedDebt, op.maxDebt);
+        assertTrue(vm.revertToState(snapshot));
+        // Identical borrow, but disallow even the one micro-USDC of rounding just observed.
+        op.maxDebt--;
+        vm.expectCall(address(BLUE), abi.encodeWithSelector(IBlue.borrow.selector));
+        reject(op);
+        assertEq(_debt(wbtcDec), op.sources[0].debt);
+    }
+
+    bytes private operationData;
+    BlueConsolidatorTest private immutable fixture = this;
+    error NestedCallsRejected();
+
+    function testNestedCalls() public {
+        BlueConsolidator.Operation memory op = operation();
+        operationData = abi.encode(op);
+        vm.mockFunction(address(ROUTER), address(this), abi.encodeWithSelector(ROUTER.exactInputSingle.selector));
+        vm.prank(borrower);
+        (bool ok, bytes memory reason) = address(c).call(abi.encodeCall(c.execute, (op)));
+        assertFalse(ok);
+        assertEq(reason, abi.encodeWithSelector(NestedCallsRejected.selector));
+    }
+
+    // Run inside the swap, while the original callback is still active.
+    function exactInputSingle(ISwapRouter02.ExactInputSingleParams calldata) external {
+        fixture.assertNestedCallsRejected();
+    }
+
+    function assertNestedCallsRejected() external {
+        BlueConsolidator.Operation memory op = abi.decode(operationData, (BlueConsolidator.Operation));
+        reject(op);
+        vm.expectRevert(BlueConsolidator.InvalidCallback.selector);
+        vm.prank(address(BLUE));
+        c.onMorphoFlashLoan(op.maxDebt - 1, operationData);
+        revert NestedCallsRejected();
+    }
+
+    function testExistingBorrowShares() public {
+        BlueConsolidator.Operation memory op = operation();
+        vm.mockCall(address(BLUE), abi.encodeCall(IBlue.position, (c.TARGET(), borrower)), abi.encode(0, 1, 0));
+        reject(op);
+    }
+
+    function testChangedBlueCollateral() public {
+        BlueConsolidator.Operation memory op = operation();
+        op.previousCollateral = 1;
+        reject(op);
+    }
+
+    function testDuplicateSource() public {
+        BlueConsolidator.Operation memory op = operation();
+        op.sources[1] = op.sources[0];
+        reject(op);
+    }
+
+    function testSwappedSources() public {
+        BlueConsolidator.Operation memory op = operation();
+        (op.sources[0], op.sources[1]) = (op.sources[1], op.sources[0]);
+        reject(op);
+    }
+
+    function testDifferentMaturities() public {
+        BlueConsolidator.Operation memory op = operation();
+        op.sources[1].market.maturity++;
+        reject(op);
+    }
+
+    function testIlliquidMarketRollsBack() public {
+        BlueConsolidator.Operation memory op = operation();
+        vm.mockCallRevert(address(BLUE), abi.encodeWithSelector(IBlue.borrow.selector), bytes("illiquid market"));
+        vm.expectRevert(bytes("illiquid market"));
+        vm.prank(borrower);
+        c.execute(op);
+        assertEq(_debt(cbbtcDec), op.sources[1].debt);
+        assertEq(_collateral(wbtcDec, 0), op.sources[0].collateral);
+    }
+
+    function testHealthCheckRejectsPriceDrop() public {
+        BlueConsolidator.Operation memory op = operation();
+        // First price is used by Blue during borrow, second by the consolidator.
+        bytes[] memory prices = new bytes[](2);
+        prices[0] = abi.encode(uint256(1e39));
+        prices[1] = abi.encode(uint256(1));
+        vm.mockCalls(CBBTC_ORACLE, abi.encodeWithSignature("price()"), prices);
+        reject(op);
+        assertEq(_debt(wbtcDec), op.sources[0].debt);
+    }
+
+    function testPayoffAboveCap() public {
         BlueConsolidator.Operation memory op = operation();
         op.maxDebt -= 2;
         reject(op);

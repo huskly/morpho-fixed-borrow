@@ -100,7 +100,11 @@ Options:
   --rpc-url       Ethereum RPC (default: $ETH_RPC_URL or ${DEFAULT_RPC})
   --signer        trezor (default) | unlocked (local anvil fork only)
   --hd-path       Trezor derivation path (default: $HD_PATH or cast's default, m/44'/60'/0'/0/0)
-  --yes           Do not ask for confirmation before each transaction
+  --yes           Skip confirmations (not allowed with Trezor for Blue consolidation)
+
+Blue consolidation environment:
+  WBTC_MIDNIGHT_ID, CBBTC_MIDNIGHT_ID   Public source market IDs for preview, execution and status
+  BLUE_CONSOLIDATOR                     Owner deployment address for execution, recovery and permission status
 `;
 
 const { positionals, values: opts } = parseArgs({

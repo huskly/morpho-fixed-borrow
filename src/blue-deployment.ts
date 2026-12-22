@@ -8,7 +8,7 @@ import {
   type Address,
   type PublicClient,
 } from "viem";
-import { checkSigner, send, type Sender } from "./send.ts";
+import { checkSigner, readAfterSend, send, type Sender } from "./send.ts";
 
 export function artifact() {
   return JSON.parse(
@@ -48,6 +48,7 @@ export async function verifyBlueDeployment(
   client: PublicClient,
   address: Address,
   owner: Address,
+  blockNumber?: bigint,
 ) {
   const { object, immutableReferences } = artifact().deployedBytecode;
   const refs = Object.values(immutableReferences);
@@ -59,12 +60,14 @@ export async function verifyBlueDeployment(
     owner,
   );
   if (
-    (await client.getCode({ address }))?.toLowerCase() !== expected ||
+    (await client.getCode({ address, blockNumber }))?.toLowerCase() !==
+      expected ||
     getAddress(
       await client.readContract({
         address,
         abi: parseAbi(["function owner() view returns (address)"]),
         functionName: "owner",
+        blockNumber,
       }),
     ) !== owner
   )
@@ -81,5 +84,7 @@ export async function deployBlue(client: PublicClient, sender: Sender) {
   );
   if (!address) throw Error("Missing deployment address");
   console.log(`BLUE_CONSOLIDATOR=${address}`);
-  await verifyBlueDeployment(client, address, sender.from);
+  await readAfterSend((block) =>
+    verifyBlueDeployment(client, address, sender.from, block),
+  );
 }

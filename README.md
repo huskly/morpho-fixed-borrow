@@ -294,7 +294,8 @@ for the test and pass the corresponding date to the CLI. Do not proceed on a fai
 Review the entire quote, absolute cbBTC floor against independent pricing (slippage is relative to the quote, **not**
 parity), oracle, health at minimum output, liquidity and uncapped estimated APY. Debt at origination is capped at
 payoff plus one micro-USDC for rounding. The signed deadline is 15 minutes or one second before maturity, whichever
-comes first. Allow ample time for signing and recovery before maturity.
+comes first. The CLI requires more than 60 seconds remaining before handing off to the signer. The transaction
+can still expire during hardware confirmation or mining. Allow ample time for signing and recovery before maturity.
 
 **Live actions, only after independent contract review and explicit hardware-wallet confirmation:**
 
@@ -305,6 +306,8 @@ comes first. Allow ample time for signing and recovery before maturity.
    Permissions are broad and separate from the refinance. Review each Trezor prompt. Reject unexpected recipients.
 3. On interruption **check pending receipts before retrying**. Use `node src/cli.ts blue-consolidation-status --from-maturity 2026-12-25`
    for RPC-only balances and operator flags. A verification failure does not mean the refinance reverted.
+   If an authorization receipt is lost, the CLI checks for a mined grant. A transaction can still land after these
+   checks finish. Recheck permissions after all pending transactions settle, even if the first status looked clear.
    For each outstanding new grant run `node src/cli.ts revoke-blue-consolidator --protocol blue` or
    `node src/cli.ts revoke-blue-consolidator --protocol midnight` with the same `BLUE_CONSOLIDATOR`. Recheck flags.
    This targeted recovery does not use order books or require active source loans.

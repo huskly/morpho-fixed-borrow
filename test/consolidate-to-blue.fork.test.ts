@@ -44,6 +44,14 @@ test("RPC-only BTC consolidation and targeted recovery", async () => {
   const before = await client.getTransactionCount({ address: USER });
   await cli(...args);
   assert.equal(await client.getTransactionCount({ address: USER }), before);
+  await assert.rejects(
+    cli("deploy-blue-consolidator"),
+    /Deployment requires --execute/,
+  );
+  await assert.rejects(
+    cli(...args, "--signer", "trezor"),
+    /Interactive confirmation required/,
+  );
   const deployment = await cli("deploy-blue-consolidator", "--execute");
   const operator = getAddress(
     /BLUE_CONSOLIDATOR=(0x[0-9a-fA-F]{40})/.exec(deployment)![1],
@@ -72,6 +80,25 @@ test("RPC-only BTC consolidation and targeted recovery", async () => {
     "success",
   );
   assert.deepEqual(await flags(), [true, false]);
+  // With Blue already granted, both failure paths should revoke only Midnight.
+  for (const [fault, expected] of [
+    ["receipt", /Authorization outcome unknown/],
+    ["deadline", /Too close to the signed deadline/],
+  ] as const) {
+    const nonce = await client.getTransactionCount({ address: USER });
+    process.env.BLUE_FORK_FAULT = fault;
+    try {
+      await assert.rejects(cli(...args, "--execute"), expected);
+    } finally {
+      delete process.env.BLUE_FORK_FAULT;
+    }
+    assert.equal(
+      await client.getTransactionCount({ address: USER }),
+      nonce + 2,
+    );
+    assert.deepEqual(await flags(), [true, false]);
+    assert.deepEqual((await state("wbtc")).src, w.src);
+  }
   await cli("revoke-blue-consolidator", "--protocol", "blue");
   assert.deepEqual(await flags(), [false, false]);
   const result = await cli(...args, "--execute");

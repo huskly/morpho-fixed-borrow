@@ -5,6 +5,7 @@ import {
   ContractFunctionRevertedError,
   decodeErrorResult,
   getAddress,
+  parseAbi,
   type Abi,
   type Address,
   type Hex,
@@ -27,6 +28,11 @@ const errorAbis: Abi[] = [
   midnightAbi,
   callbackAbi,
   consolidatorAbi,
+  parseAbi([
+    "error InvalidCallback()",
+    "error NotOwner()",
+    "error UnsafeOperation()",
+  ]),
   blueAbi,
   erc20Abi,
 ];
@@ -123,7 +129,25 @@ export function describeRevert(err: unknown): string {
 // has not seen that block yet (e.g. a repay simulated without the approval that was just mined), so simulations
 // are pinned to at least this block and retried briefly.
 let lastSentBlock = 0n;
-export const receiptBlock = () => lastSentBlock;
+// Retry reads only, never signing or broadcasting. Preserve a fixed receipt block across attempts.
+export async function readAfterSend<T>(
+  read: (block: bigint) => Promise<T>,
+  block = lastSentBlock,
+  attempts = 4,
+): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await read(block);
+    } catch (err) {
+      if (attempt === attempts) throw err;
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  }
+}
+export function checkDeadline(deadline: bigint, now: bigint) {
+  if (deadline <= now + 60n)
+    throw Error("Too close to the signed deadline; review a new preview");
+}
 
 async function simulate(
   client: PublicClient,
@@ -131,21 +155,19 @@ async function simulate(
   to: Address | undefined,
   data: Hex,
 ): Promise<void> {
-  for (let attempt = 1; ; attempt++) {
-    try {
+  await readAfterSend(
+    async (block) => {
       const latest = await client.getBlockNumber();
       await client.call({
         account: from,
         to,
         data,
-        blockNumber: latest > lastSentBlock ? latest : lastSentBlock,
+        blockNumber: latest > block ? latest : block,
       });
-      return;
-    } catch (err) {
-      if (lastSentBlock === 0n || attempt === 4) throw err;
-      await new Promise((r) => setTimeout(r, 3000));
-    }
-  }
+    },
+    lastSentBlock,
+    lastSentBlock === 0n ? 1 : 4,
+  );
 }
 
 // Simulates the call from the user's address, then (after confirmation) signs and sends it with `cast send`.
@@ -156,6 +178,7 @@ export async function send(
   label: string,
   to: Address | undefined,
   data: Hex,
+  deadline?: bigint,
 ): Promise<Address | undefined> {
   console.log(`\n--- ${label}`);
   console.log(`to:   ${to ?? "(contract creation)"}`);
@@ -169,6 +192,9 @@ export async function send(
   }
   console.log("simulation: OK");
   await confirm(sender, `Send "${label}"?`);
+  // Time spent at the prompt can invalidate a simulation. Never silently extend the deadline.
+  if (deadline !== undefined)
+    checkDeadline(deadline, (await client.getBlock()).timestamp);
   if (sender.signer.kind === "trezor")
     console.log(
       "Confirm the transaction on the Trezor. Check that 'to' matches the address above.",

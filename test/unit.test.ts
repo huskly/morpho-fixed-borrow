@@ -162,6 +162,31 @@ test("midnightMarketId reproduces the API market id", () => {
 });
 
 import { swapFloor } from "../src/consolidate-to-blue.ts";
+import { BaseError, toFunctionSelector } from "viem";
+import { describeRevert, checkDeadline, readAfterSend } from "../src/send.ts";
+
+test("Blue callback errors are readable without a Forge artifact", () => {
+  for (const name of ["InvalidCallback", "NotOwner", "UnsafeOperation"]) {
+    const err = Object.assign(new BaseError("simulation failed"), {
+      data: toFunctionSelector(`${name}()`),
+    });
+    assert.equal(describeRevert(err), name);
+  }
+});
+test("signing requires more than a minute before expiry", () => {
+  assert.throws(() => checkDeadline(160n, 100n), /deadline/);
+  assert.throws(() => checkDeadline(99n, 100n), /deadline/);
+  checkDeadline(161n, 100n);
+});
+test("transient post-send read failures retry without changing the receipt block", async () => {
+  let attempts = 0;
+  const result = await readAfterSend(async (block) => {
+    if (++attempts === 1) throw Error("header not found");
+    return block;
+  }, 42n);
+  assert.equal(result, 42n);
+  assert.equal(attempts, 2);
+});
 import { expectedRuntime } from "../src/blue-deployment.ts";
 import { padHex, concatHex, type Hex } from "viem";
 import { USDC } from "../src/config.ts";
