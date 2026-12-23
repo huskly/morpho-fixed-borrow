@@ -1,42 +1,102 @@
 # morpho-cli
 
-Manages fixed-rate Morpho Midnight USDC loans (WBTC/USDC, cbBTC/USDC and wstETH/USDC on Ethereum; see below for wstETH), signing
-with a Trezor through Foundry's `cast`:
+Manage USDC loans on Ethereum across Morpho Blue (variable rate) and Morpho Midnight (fixed term).
+Supported collateral: WBTC, cbBTC and [wstETH](#wsteth-reviewed-midnight-oracle).
 
-1. **Migrate** a Morpho Blue variable-rate loan into a Midnight fixed-rate market (`migrate`, then `cleanup`).
-2. **Roll** the Midnight loan into a later maturity before it matures (`roll`), as many times as needed.
-3. **Consolidate** WBTC and cbBTC Midnight loans into one variable-rate cbBTC/USDC loan
-   ([`consolidate-to-blue`](#consolidate-to-blue-unaudited)).
-4. Inspect positions, quotes and authorizations at any time (`status`, `quote`), and remove the authorizations when
-   done (`revoke`).
+| Goal                                                           | Command                                                             |
+| -------------------------------------------------------------- | ------------------------------------------------------------------- |
+| Inspect positions, fixed rates or roll timing                  | `status`, `quote`, [`advise`](#advise)                              |
+| Move from Blue to Midnight                                     | [`migrate`](#migrate), then [`cleanup`](#cleanup)                   |
+| Stay on Midnight at a later maturity                           | [`roll`](#roll)                                                     |
+| Pay down Midnight debt with wallet USDC                        | [`repay`](#repay)                                                   |
+| Return one Midnight loan to Blue without a lender offer        | [`to-blue`](#midnight-to-blue)                                      |
+| Combine loans into a later fixed term                          | [`consolidate`](#consolidate-unaudited) (unaudited)                 |
+| Combine WBTC and cbBTC loans into one variable-rate cbBTC loan | [`consolidate-to-blue`](#consolidate-to-blue-unaudited) (unaudited) |
+| Remove operator permissions                                    | [Revocation commands](#revoking-permissions)                        |
 
-## Midnight to Blue
+**Act before the maturity timestamp.** Midnight debt includes interest. Paying early does not discount it,
+and after maturity the position can be liquidated regardless of health factor. Leave time for signatures,
+mining and recovery. If fixed offers dry up, check `to-blue` eligibility or arrange USDC for repayment.
 
-Preview a full migration to the configured variable-rate market (no existing Blue debt):
+## Requirements
+
+- Node.js >= 22.18 (runs TypeScript directly; CI uses Node 24). Run `npm ci` from the repository root.
+- For reads: an Ethereum mainnet RPC (defaults to a public endpoint) and an account address. Market discovery
+  and fixed-rate offers also use the Morpho API. No hardware wallet is needed for reads.
+- For mainnet writes: ETH for gas, Foundry `cast` and a USB-connected Trezor (install Trezor udev rules on Linux).
+- For rehearsals: `cast` and `anvil` with Osaka support (Foundry 1.9.0 tested). Older Anvil defaults such as
+  Prague cannot simulate Midnight's `CLZ` opcode. Both consolidation routes also use local `forge` builds.
 
 ```sh
-node src/cli.ts to-blue --loan cbbtc --from-maturity YYYY-MM-DD
+export ETH_FROM=0xYourAddress
+node src/cli.ts --help
+node src/cli.ts status
 ```
 
-Use `--market` to disambiguate positions. Review the destination oracle, liquidity, health factor and estimated
-post-borrow APY. Rates are variable, not capped. Moving early pays the full Midnight debt and starts Blue interest immediately.
-Add `--execute` only after review. Complete before maturity. No lender offer or upfront USDC is needed.
+The CLI reads `.env` from the repository root. Shell variables override the file; CLI flags override both.
+Keep `.env` and account-specific output private.
 
-The [Ethereum BlueFallbackRolling](https://docs.morpho.org/developers/midnight/concepts/rolling-loans/)
-contract is `0x6910E21c20a09BB3a2026a24585aF1E63d769fe6`. Expect seven transactions per position:
-authorize on both protocols, enable the configuration, roll, disable the configuration, revoke both permissions.
-Only the roll is atomic. **Enabling the configuration commits you to the move**: anyone can trigger the full roll
-for zero incentive during the 15-minute window, even if you decline the next signature. No partial roll is allowed.
+| Flag        | Variable      | Purpose                                                        |
+| ----------- | ------------- | -------------------------------------------------------------- |
+| `--from`    | `ETH_FROM`    | Required account, even for quotes                              |
+| `--rpc-url` | `ETH_RPC_URL` | Ethereum RPC endpoint                                          |
+| `--hd-path` | `HD_PATH`     | Optional Trezor derivation path; otherwise uses cast's default |
 
-If interrupted, inspect `status` before retrying. Use `node src/cli.ts revoke-roller` for remaining roller permissions;
-this does not erase configurations. Wait for any previous window to expire before reauthorizing. Verify both positions.
-For a local Anvil rehearsal with eligible positions in all configured markets, export `ETH_FROM` and `MATURITY` and run
-`node --test test/to-blue.fork.test.ts`.
+If you set a path, verify the account with `cast wallet address --trezor --mnemonic-derivation-path "$HD_PATH"`.
 
-## How it works
+## Commands
 
-Both moves are a single `Midnight.take()` on a lender's bid (a fixed-rate borrow), with an audited, immutable Tenor
-callback as the taker callback. Within one transaction the callback receives the borrowed USDC, repays the old loan,
+Start with read-only checks. Use `wbtc`, `cbbtc` or `wsteth` for `--loan`.
+
+```sh
+node src/cli.ts status
+node src/cli.ts quote --loan wbtc
+node src/cli.ts advise --loan wbtc
+node src/cli.ts to-blue --loan cbbtc --from-maturity 2026-12-25  # preview
+```
+
+`status` shows all configured loans, health factors, days left and callback and roller permissions.
+`quote` sizes offers to the current Blue debt, or 1,000 USDC if none. Use `advise` for coverage of actual
+Midnight debt. Neither a quote nor a recommendation reserves liquidity.
+
+**Only `to-blue` and `consolidate-to-blue` default to a preview of the move.** Add `--execute` to proceed.
+`deploy-blue-consolidator` also requires `--execute`. Other write commands, including the examples below,
+can send real transactions **without** that flag. [Rehearse on a fork first](#rehearse-on-a-mainnet-fork-first).
+
+```sh
+node src/cli.ts migrate --loan wbtc --maturity 2026-12-25 --max-rate 4.5
+node src/cli.ts cleanup --loan wbtc --maturity 2026-12-25
+node src/cli.ts roll --loan wbtc --from-maturity 2026-12-25 --maturity 2027-03-26 --max-rate 6
+node src/cli.ts repay --loan wsteth --maturity 2026-12-25 --amount 100
+```
+
+Dates and amounts are examples, not a sequence to run blindly. Use UTC dates (`YYYY-MM-DD`) from `status` and
+`quote`. `--amount` and `--buffer` are USDC; `--max-rate 4.5` means 4.5% simple APR. The cap applies before
+rounding for display. Blue APYs are estimates, not caps.
+
+By default the CLI checks the Trezor address, simulates each transaction and asks before sending. Verify the
+operation and full destination on the device against the expected contract, not just the printed address.
+Expect Blue or Midnight for protocol calls, the token for approvals, the roller or your own deployment for
+route-specific calls, and contract creation for deployments. Use `--signer unlocked` and `--yes` only on a
+local Anvil fork. `--yes` skips CLI confirmations and is rejected with Trezor for Blue consolidation.
+
+### Selecting a market
+
+Midnight markets must match the Blue loan token and have a collateral slot with the same token, LLTV and
+oracle, except for the [reviewed wstETH oracle](#wsteth-reviewed-midnight-oracle). See [src/config.ts](src/config.ts)
+for Blue market IDs and contract addresses.
+
+- `--market` takes a Midnight market ID. For `migrate` and `cleanup`, pin the **same ID** if several markets
+  share a date. Otherwise each command independently selects the highest bid tick for that date.
+- `quote` can target one market. For `status`, pair `--market` with `--loan`; other loans are still shown.
+- `repay` and `to-blue` require `--market` if multiple markets on that date hold debt.
+- For `roll` and `consolidate`, `--market` selects the **destination**, not the source. `roll` uses the first
+  matching source with debt. Verify the source before signing. Blue consolidation uses separate IDs below.
+
+### Fixed-rate borrowing
+
+`migrate` and `roll` each use a single `Midnight.take()` on a lender's bid (a fixed-rate borrow), with a Tenor
+callback. Within one transaction the callback receives the borrowed USDC, repays the old loan,
 and moves the collateral to the new Midnight market. Midnight checks the position's health at the end, and the
 whole transaction reverts if anything fails. No Tenor frontend is involved, and the callback fee is set to 0.
 
@@ -45,54 +105,8 @@ whole transaction reverts if anything fails. No Tenor frontend is involved, and 
 | `migrate`: Blue -> Midnight        | `BorrowBlueToMidnightCallback` `0xbB91265Fd479094d7f1B1B20AF79A07442df9850`  | Blue and Midnight       |
 | `roll`: Midnight -> later Midnight | `BorrowMidnightRenewalCallback` `0xAbae3A858f53C7010D07ee930b3a0621adcFBBA8` | Midnight                |
 
-At startup the CLI checks on-chain that both callbacks are wired to the Morpho Blue and Midnight addresses below.
-Tenor's address page also lists Base deployments, where the same addresses have **different** roles (for example
-`0x7d4A…5F18` is `BorrowMidnightToBlueCallback` on Ethereum). Do not authorize any other callback.
-
-Only Midnight markets that mirror the Blue market are used: same loan token, and a collateral slot with the same
-collateral token, LLTV **and oracle**. Markets with other oracles are priced very differently.
-
-## Requirements
-
-- Node >= 22.18 (runs the TypeScript directly)
-- Foundry (`cast`, `anvil`), tested with 1.9.0. Midnight uses the Osaka `CLZ` opcode, so anvil must
-  default to Osaka or later. Older anvil (e.g. 1.5.1, which defaults to Prague) fails the `take`
-  simulation with "An internal error was received" (`EVM error NotActivated` in anvil's log).
-- Trezor with the Ethereum app, connected over USB (Linux: Trezor udev rules installed)
-
-```sh
-npm install
-export ETH_FROM=0xYourAddress
-export HD_PATH="m/44'/60'/0'/0/N"        # optional; defaults to m/44'/60'/0'/0/0
-export ETH_RPC_URL=https://...           # optional; defaults to a public RPC
-```
-
-You can also place `ETH_FROM`, `HD_PATH`, and `ETH_RPC_URL` in a `.env` file in the project root (shell environment
-variables and CLI flags take precedence). Find the account index with
-`cast wallet address --trezor --mnemonic-derivation-path "m/44'/60'/0'/0/N"` for N = 0, 1, 2, ...
-
-## Commands
-
-```sh
-node src/cli.ts status                                   # positions, days to maturity, authorizations
-node src/cli.ts quote   --loan wbtc                      # fixed rates for every mirror maturity
-node src/cli.ts migrate --loan wbtc --maturity 2026-12-25 --max-rate 4.5     # optionally --amount 50000
-node src/cli.ts cleanup --loan wbtc --maturity 2026-12-25
-node src/cli.ts roll    --loan wbtc --from-maturity 2026-12-25 --maturity 2027-03-26 --max-rate 6
-node src/cli.ts repay   --loan wsteth --maturity 2026-12-25 --amount 10000   # partial early repayment
-node src/cli.ts advise                                   # roll now or wait, and into which maturity
-node src/cli.ts revoke
-node src/cli.ts consolidate-to-blue --from-maturity 2026-12-25 --slippage 0.3  # preview only
-node src/cli.ts blue-consolidation-status --from-maturity 2026-12-25           # positions and operator flags
-```
-
-See [consolidate-to-blue](#consolidate-to-blue-unaudited) for the required market IDs, deployment and recovery commands.
-
-Every command that sends transactions prints a plan and asks for confirmation. It checks that the Trezor address
-matches `ETH_FROM`, simulates each transaction from your address, and asks again before each one is signed. When
-signing, check on the Trezor that `to` matches the printed address: Morpho Blue `0xBBBB…FFCb`, Midnight `0x4716…045f`,
-or the token being approved (USDC `0xA0b8…eB48`, WBTC `0x2260…C599`, cbBTC `0xcbB7…33Bf`). The Trezor may warn that a
-token or contract is unknown, because `cast` does not send it token metadata. Accept only if the address matches.
+The CLI checks the migration callback against both protocols and the renewal callback against Midnight.
+Authorizations and any later cleanup are separate transactions; they do not revert if the take fails.
 
 ### migrate
 
@@ -103,10 +117,10 @@ repay more than the debt, and Blue debt grows every block. `--amount` migrates o
 
 ### cleanup
 
-Finishes a migration. Repays the leftover Blue debt from your wallet's USDC (a few dollars; keep ~5 USDC in the
-wallet), withdraws the leftover collateral, and supplies it to the same Midnight market. Needs an approval for each
-token. Collateral already in the wallet (e.g. from an interrupted cleanup) is supplied too; the confirmation prompt
-shows the amount. Safe to re-run.
+Finishes a migration. Repays **all remaining Blue debt** from your wallet's USDC, withdraws the collateral and supplies it to
+Midnight. Keep enough USDC for the remainder plus accrued interest. The CLI requests token approvals only if
+needed. It also supplies **all matching collateral already in your wallet**. Check the amount before confirming,
+including when retrying an interrupted cleanup.
 
 After a partial `migrate --amount`, run `migrate` again without `--amount` before `cleanup`: `cleanup` would
 otherwise try to repay the rest of the Blue debt from the wallet.
@@ -118,16 +132,16 @@ authorize the renewal callback on Midnight, then `take()`.
 
 Midnight debt does not grow before maturity, so the new loan is sized to repay the old debt **exactly**. The callback
 then moves all collateral in the same transaction, and no cleanup is needed. The plan shows the new rate, the amount
-owed at the new maturity, the resulting health factor, and the extra interest of rolling early (see below).
+owed at the new maturity, the resulting health factor and the extra interest of rolling early.
 `--amount` rolls only part of the debt and moves collateral in proportion; a later `roll` without `--amount` moves the
 rest.
 
-If Midnight's settlement fee for USDC becomes non-zero (it is 0 today), the proceeds can change by one unit between
-simulation and mining. The take then reverts with `ExcessRepayment` (only gas is lost); re-run `roll`.
+With a nonzero settlement fee, proceeds can change by one unit between simulation and mining.
+The take can then revert with `ExcessRepayment` (only gas is lost); re-run `roll`.
 
 ### repay
 
-Repays part of a Midnight loan before maturity from the wallet's USDC. Sends up to two transactions: approve USDC to
+Repays some or all of a Midnight loan before maturity from the wallet's USDC. Sends up to two transactions: approve USDC to
 Midnight, then `repay()`. Collateral stays on the market.
 
 Midnight records the debt as the amount owed at maturity, interest included, and `repay` retires it 1:1 in the loan
@@ -135,7 +149,8 @@ token: repaying early costs the same USDC as repaying at maturity, so it is a pr
 lowers the amount due at maturity and raises the health factor. That matters because a position becomes liquidatable
 before maturity once its debt exceeds the maximum borrowable amount (`HF` below 1 in `status`); after maturity anyone
 can liquidate it regardless. The plan prints the debt and health factor before and after. `--amount` is required (pass
-the full debt to repay it all). If several markets share the maturity, the one holding your debt is used.
+the full debt to repay it all). For a full repayment, verify the exact debt to six decimals on chain:
+`status` truncates USDC to two decimals and can hide a residual balance.
 
 ### advise
 
@@ -160,58 +175,83 @@ of lenders quoting. Then it checks, in order:
 5. Otherwise **WAIT**.
 
 The best target is the one where rolling now saves the most. For a ROLL it prints the matching `roll` command.
-Fewer than 2 lenders quoting only prints a warning: today a single lender often provides all offers.
+Fewer than two lenders triggers a warning, not a roll by itself. `advise` evaluates fixed-rate rolls only;
+it does not check whether you qualify for `to-blue`.
 
-### revoke
+## Midnight to Blue
 
-Removes every authorization the tool granted: the migration callback on Blue and Midnight, and the renewal callback
-on Midnight. Run it after migrating or rolling all loans (authorizations are per account, not per market).
+Preview a full migration to the configured variable-rate market (no existing Blue debt):
 
-## Fixed-term reminders
+```sh
+node src/cli.ts to-blue --loan cbbtc --from-maturity 2026-12-25
+```
 
-- Repay or roll **before** the maturity timestamp. After it, anyone can liquidate the position regardless of health,
-  and the liquidation bonus reaches its maximum within 60 minutes. `status` shows the days left.
-- The amount owed at maturity is the Midnight debt shown by `status` (it already includes the interest).
-- `repay` (and therefore `roll`) costs face value, 1 USDC per unit, at any time. Rolling `d` days early costs roughly
-  `debt × new rate × d / 365` of extra interest; `roll` prints the estimate. Rolling late is cheaper, but leave margin:
-  liquidity can disappear (on 2026-11-03 a single lender provided all offers), and without fixed-rate offers the
-  debt must be repaid in USDC. Check `quote` regularly as maturity approaches.
+Use `--market` to disambiguate positions. Review the destination oracle, liquidity, health factor and estimated
+post-borrow APY. Rates are variable, not capped. Moving early pays the full Midnight debt and starts Blue interest immediately.
+Execution requires both roller permissions to be off initially. Add `--execute` only after review.
+Complete before maturity. No lender offer or upfront USDC is needed.
+
+The [Ethereum BlueFallbackRolling](https://docs.morpho.org/developers/midnight/concepts/rolling-loans/)
+contract is `0x6910E21c20a09BB3a2026a24585aF1E63d769fe6`. Expect seven transactions per position:
+authorize on both protocols, enable the configuration, roll, disable the configuration, revoke both permissions.
+Only the roll is atomic. **Enabling the configuration commits you to the move**: anyone can trigger the full roll
+for zero incentive during the 15-minute window, even if you decline the next signature. No partial roll is allowed.
+
+If interrupted, inspect `status` before retrying. Use `node src/cli.ts revoke-roller` for remaining roller permissions;
+this does not erase configurations. Wait for any previous window to expire before reauthorizing. Verify both positions.
+
+## Revoking permissions
+
+Operator permissions apply to the account, not just one market. Check for pending transactions and verify
+permissions after revocation. These commands do not reset ERC-20 allowances.
+
+| Operator                                                                                          | Check                                                  | Remove                                                                         |
+| ------------------------------------------------------------------------------------------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------ |
+| Tenor migration (Blue and Midnight), renewal (Midnight), and configured `CONSOLIDATOR` (Midnight) | `status`                                               | `node src/cli.ts revoke`                                                       |
+| BlueFallbackRolling                                                                               | `status`                                               | `node src/cli.ts revoke-roller`                                                |
+| `BLUE_CONSOLIDATOR`                                                                               | `blue-consolidation-status --from-maturity YYYY-MM-DD` | [`revoke-blue-consolidator --protocol blue` or `midnight`](#verify-or-recover) |
+
+Keep the deployment addresses configured until you have verified cleanup. `revoke` does not cover the roller
+or `BLUE_CONSOLIDATOR`.
 
 ## Rehearse on a mainnet fork first
 
+Fork tests start local Anvil at the current chain head and impersonate `FORK_ACCOUNT` (defaults to `ETH_FROM`).
+Export the account in your shell: only `npm run test:fork:blue` explicitly loads `.env` for the test runner.
+`FORK_URL` defaults to a public RPC, not `ETH_RPC_URL`. `MATURITY` defaults to `2026-12-25` and `ROLL_MATURITY`
+to `2027-03-26`. Override them to match your positions and available offers.
+
 ```sh
-npm test            # offline unit tests (tick math, market ids, roll sizing)
-npm run test:fork   # migrate -> cleanup (if Blue debt is left) -> roll -> revoke on an anvil fork
+npm run test:fork
+node --test test/to-blue.fork.test.ts
 ```
 
-The fork test forks the current chain head (quotes are live signed offers) and impersonates `FORK_ACCOUNT` (default:
-`ETH_FROM`). Other env overrides: `FORK_URL`, `MATURITY` (roll source, default 2026-12-25), `ROLL_MATURITY` (default
-2027-03-26). Loans without Blue debt skip the migrate step; loans without debt at `MATURITY` skip the roll.
+- `test:fork` covers migration, cleanup, roll, partial repayment and revocation. Set `LOAN` to focus on one
+  collateral or `SKIP_ROLL=1` to omit rolling. Some tests skip when positions are missing. Check the output.
+- The `to-blue` suite expects eligible positions for **all three** loans at `MATURITY` and no roller permissions.
+  For one position, rehearse manually instead. See each consolidation section for its own tests.
 
-Or step through it by hand with exactly the same commands:
+For a manual rehearsal, start Anvil with an exported RPC URL. In a second terminal, use the local URL and
+unlocked signer on **every** command:
 
 ```sh
-anvil --fork-url $ETH_RPC_URL --auto-impersonate
-node src/cli.ts roll --loan wbtc --from-maturity 2026-12-25 --maturity 2027-03-26 --max-rate 6 \
+# Terminal 1
+anvil --fork-url "$ETH_RPC_URL" --auto-impersonate
+
+# Terminal 2 (with ETH_FROM set)
+node src/cli.ts to-blue --loan cbbtc --from-maturity 2026-12-25 --execute \
   --rpc-url http://127.0.0.1:8545 --signer unlocked
 ```
-
-## Future ideas
-
-- **`unroll` (Midnight -> Blue).** A fallback for when no acceptable fixed-rate offers exist near maturity: move the
-  Midnight loan back to the Blue variable-rate market instead of repaying it in USDC. Tenor's
-  `BorrowMidnightToBlueCallback` on Ethereum (`0x7d4A92F88c22c6dD31F0fB67F27cAFC8e90f5F18`) is built for this. Not
-  implemented yet; it would need its own source review, sizing rules and fork test before use.
 
 ## wstETH: reviewed Midnight oracle
 
 wstETH uses 18 decimals. The Blue market is
 `0xb323495f7e4148be5643a4ea4a8221eef163e4bccfdedc2a6f4696baacbc86cc`.
-The first destination was `0x20db6336fa557dab4d29e3d6c3eaca63d99911b8d9106c4642c165b054ce4f03`,
-maturing **2026-12-25 15:00 UTC**. Both use 86% LLTV, but the Midnight markets use a different oracle than the Blue market.
+An example Midnight market is `0x20db6336fa557dab4d29e3d6c3eaca63d99911b8d9106c4642c165b054ce4f03`,
+maturing **2026-12-25 15:00 UTC**. Both use 86% LLTV, but this Midnight market uses a different oracle than the Blue market.
 For this Blue market only, Midnight markets may use either the Blue oracle `0x48F7…40e2` or the reviewed Midnight oracle
 below, at any maturity, so `quote`, `status`, `roll` and `advise` find them without `--market`. All other markets must
-use the Blue market's own oracle. `--market` still restricts a command to one exact market.
+use the Blue market's own oracle. See the [oracle review](ORACLE-REVIEW.md).
 
 Destination oracle `0xe087ad7fe989cf63f8383579d160a20ee7e69f9f` is verified MorphoChainlinkOracleV2:
 base feeds `0x4F67e4d9BD67eFa28236013288737D39AeF48e79` (custom wstETH/ETH) and
@@ -220,22 +260,20 @@ The oracle does not enforce feed staleness. Source verification and live feed re
 The migration plan shows both raw oracle prices and their percentage difference.
 
 ```sh
-export ETH_FROM=0xYourAddress
-export HD_PATH="m/44'/60'/0'/0/N" # replace N with your account index
-export MARKET=0x20db6336fa557dab4d29e3d6c3eaca63d99911b8d9106c4642c165b054ce4f03
+MARKET=0x20db6336fa557dab4d29e3d6c3eaca63d99911b8d9106c4642c165b054ce4f03
 node src/cli.ts quote --loan wsteth --market "$MARKET"
-node src/cli.ts migrate --loan wsteth --market "$MARKET" --maturity 2026-12-25 --max-rate 4.77 --hd-path "$HD_PATH"
-node src/cli.ts cleanup --loan wsteth --market "$MARKET" --maturity 2026-12-25 --hd-path "$HD_PATH"
+node src/cli.ts migrate --loan wsteth --market "$MARKET" --maturity 2026-12-25 --max-rate 4.77
+node src/cli.ts cleanup --loan wsteth --market "$MARKET" --maturity 2026-12-25
 node src/cli.ts status --loan wsteth --market "$MARKET"
-node src/cli.ts revoke --hd-path "$HD_PATH"
+node src/cli.ts revoke
 ```
 
 4.77 is an example maximum APR, not a guaranteed quote; 4.7608 rounds to 4.76 but exceeds an exact 4.76 cap.
-Keep ETH for gas and a small USDC balance (~5 USDC) for cleanup. Cleanup also supplies any wstETH already in the
+Keep ETH for gas and enough USDC for cleanup. Cleanup also supplies any wstETH already in the
 wallet, so inspect its confirmation amount. The wstETH approval transaction goes to
 `0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0`.
 
-Migration-only fork rehearsal (no Trezor, no mainnet writes):
+Fork rehearsal without rolling (no Trezor, no mainnet writes):
 
 ```sh
 LOAN=wsteth MARKET="$MARKET" SKIP_ROLL=1 npm run test:fork
@@ -250,8 +288,20 @@ LOAN=wsteth MATURITY=2026-12-25 ROLL_MATURITY=2027-01-29 npm run test:fork
 
 ## consolidate (unaudited)
 
-Closes two loans maturing on the same date (for example cbBTC and WBTC on 2026-12-25) and opens one fixed-rate loan in
-the `--loan` market at a later maturity, in a single `take()`:
+Moves the `--merge` position and, if present, the `--loan` position from the same date into a later fixed-rate
+`--loan` market in one `take()`. The combined debt must be positive. The target must not already list the
+`--merge` token. For example, swap WBTC into cbBTC and combine it with an existing cbBTC position.
+
+Build and rehearse before deployment (the same contract build steps apply to `consolidate-to-blue`):
+
+```sh
+git submodule update --init --recursive
+(cd contracts && forge build && forge test -vv)
+npm run test:fork:consolidate
+```
+
+After independent review, deploy once, set `CONSOLIDATOR` in `.env` (or pass `--consolidator`), then use
+`consolidate`. **These are write commands.**
 
 ```sh
 node src/cli.ts deploy-consolidator          # once; then set CONSOLIDATOR=0x... in .env
@@ -261,19 +311,14 @@ node src/cli.ts revoke                       # also revokes $CONSOLIDATOR
 ```
 
 The taker callback is `MidnightConsolidateCallback` in `contracts/`, deployed by you; it is not a Tenor contract and
-has not been audited. Within the take it repays both source debts in full from the new borrow, moves the `--loan`
+has not been audited. Within the take it repays the source debt in full from the new borrow, moves the `--loan`
 collateral to the target market, swaps the `--merge` collateral into the `--loan` collateral through the Uniswap v3
 0.01% pool (SwapRouter02), and supplies it. The swap must return at least the quoted amount minus `--slippage`, or the
 whole take reverts; Midnight then checks the new position's health. Before using a deployment, the CLI checks that its
 runtime code matches the local `forge build` output and that it is wired to Midnight and SwapRouter02.
 
-The plan shows the combined debt, the rate, the expected and minimum swap output, the resulting health factor, and the
-extra interest of repaying early. Repaying before maturity costs face value, so run it close to maturity, like `roll`.
-
-```sh
-cd contracts && forge build && forge test -vv   # contract tests, synthetic positions on a mainnet fork
-npm run test:fork:consolidate                   # CLI rehearsal with your positions (FORK_ACCOUNT/ETH_FROM) on anvil
-```
+Review the combined debt, rate, expected and minimum swap output, health factor and cost of rolling early.
+`--slippage` defaults to 0.3% and accepts 0–5%. A fresh quote cannot lower the minimum you confirmed.
 
 ## consolidate-to-blue (unaudited)
 
@@ -303,7 +348,7 @@ WSTETH_MIDNIGHT_ID=0x20db6336fa557dab4d29e3d6c3eaca63d99911b8d9106c4642c165b054c
 Preview is read-only and does not require a deployed contract or a connected Trezor:
 
 ```sh
-node --env-file=.env src/cli.ts consolidate-to-blue --from-maturity 2026-12-25 --slippage 0.3
+node src/cli.ts consolidate-to-blue --from-maturity 2026-12-25 --slippage 0.3
 ```
 
 - `--slippage 0.3` (default) means 0.3% below the **original swap quote**, not below 1:1 parity. Check the absolute
@@ -317,7 +362,10 @@ node --env-file=.env src/cli.ts consolidate-to-blue --from-maturity 2026-12-25 -
 
 ### Rehearse on a local fork
 
+This npm script requires a local `.env` file.
+
 ```sh
+git submodule update --init --recursive
 (cd contracts && forge build && forge test -vv)
 npm run test:fork:blue
 ```
@@ -332,14 +380,14 @@ failed or skipped rehearsal.
 If you already have a verified deployment for the same owner and build, skip deployment.
 
 ```sh
-node --env-file=.env src/cli.ts deploy-blue-consolidator --execute
+node src/cli.ts deploy-blue-consolidator --execute
 ```
 
 Save the printed `BLUE_CONSOLIDATOR` assignment in `.env`. Keep the exact local build: the CLI checks the deployed
 runtime bytecode and owner before requesting permissions. Deployment alone grants no permissions.
 
 ```sh
-node --env-file=.env src/cli.ts consolidate-to-blue --from-maturity 2026-12-25 --slippage 0.3 --execute
+node src/cli.ts consolidate-to-blue --from-maturity 2026-12-25 --slippage 0.3 --execute
 ```
 
 Review the new preview printed by this invocation. With neither permission already active, expect **five transactions**:
@@ -357,7 +405,7 @@ permissions, even if the refinance is canceled or fails. Review the cleanup prom
 ### Verify or recover
 
 ```sh
-node --env-file=.env src/cli.ts blue-consolidation-status --from-maturity 2026-12-25
+node src/cli.ts blue-consolidation-status --from-maturity 2026-12-25
 ```
 
 After success, both Midnight BTC positions should show zero debt and collateral. Check the new Blue position and
@@ -369,8 +417,8 @@ A grant can land after the CLI finishes checking for a lost receipt. Recheck sta
 settle. For each outstanding **new** grant, run only the matching command with the same `BLUE_CONSOLIDATOR`:
 
 ```sh
-node --env-file=.env src/cli.ts revoke-blue-consolidator --protocol blue
-node --env-file=.env src/cli.ts revoke-blue-consolidator --protocol midnight
+node src/cli.ts revoke-blue-consolidator --protocol blue
+node src/cli.ts revoke-blue-consolidator --protocol midnight
 ```
 
 These revocations require signatures but do not require active source loans. Recheck status afterward.
