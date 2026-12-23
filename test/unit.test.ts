@@ -14,6 +14,7 @@ import {
 } from "../src/math.ts";
 import { LOANS, WSTETH_BLUE_ORACLE } from "../src/config.ts";
 import {
+  blueBorrowApy,
   marketAbiParams,
   marketFromApi,
   midnightMarketId,
@@ -26,6 +27,30 @@ import {
   evaluate,
   type Target,
 } from "../src/advise.ts";
+
+test("Blue APY sends the API key only to private GraphQL", async (t) => {
+  const original = process.env.MORPHO_API_KEY;
+  t.after(() => {
+    if (original === undefined) delete process.env.MORPHO_API_KEY;
+    else process.env.MORPHO_API_KEY = original;
+  });
+  const requests: Request[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    requests.push(new Request(url, init));
+    return Response.json({
+      data: { marketById: { state: { weeklyBorrowApy: 0.04 } } },
+    });
+  });
+  process.env.MORPHO_API_KEY = "test-key";
+  assert.equal(await blueBorrowApy("0x01", "7d"), 0.04);
+  delete process.env.MORPHO_API_KEY;
+  await blueBorrowApy("0x01", "7d");
+  assert.equal(requests[0].url, "https://private.api.morpho.org/graphql");
+  assert.equal(requests[0].headers.get("x-api-key"), "test-key");
+  assert.equal(requests[0].redirect, "error");
+  assert.equal(requests[1].url, "https://api.morpho.org/graphql");
+  assert.equal(requests[1].headers.has("x-api-key"), false);
+});
 
 test("roll skips dust and chooses the cheapest full fill after fees", () => {
   const dust = { offer: { tick: 4452n }, units: 1n };

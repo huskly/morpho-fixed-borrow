@@ -383,9 +383,14 @@ export async function blueBorrowApy(
   window: RateWindow,
 ): Promise<number> {
   const field = window === "7d" ? "weeklyBorrowApy" : "monthlyBorrowApy";
-  const res = await fetch(`${MORPHO_API}/graphql`, {
+  const key = process.env.MORPHO_API_KEY?.trim();
+  const api = key ? "https://private.api.morpho.org" : MORPHO_API;
+  const headers = new Headers({ "content-type": "application/json" });
+  if (key) headers.set("x-api-key", key);
+  const res = await fetch(`${api}/graphql`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers,
+    redirect: "error",
     body: JSON.stringify({
       query: `{ marketById(marketId: "${marketId}", chainId: ${CHAIN_ID}) { state { ${field} } } }`,
     }),

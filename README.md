@@ -36,6 +36,9 @@ node src/cli.ts status
 The CLI reads `.env` from the repository root. Shell variables override the file; CLI flags override both.
 Keep `.env` and account-specific output private.
 
+Optionally set `MORPHO_API_KEY` in `.env` for higher rate limits on Morpho GraphQL requests.
+Without a key, the CLI uses public GraphQL. REST requests always use the public API without the key.
+
 | Flag        | Variable      | Purpose                                                        |
 | ----------- | ------------- | -------------------------------------------------------------- |
 | `--from`    | `ETH_FROM`    | Required account, even for quotes                              |
