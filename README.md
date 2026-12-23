@@ -1,4 +1,4 @@
-# morpho-fixed-borrow
+# morpho-cli
 
 Manages fixed-rate Morpho Midnight USDC loans (WBTC/USDC, cbBTC/USDC and wstETH/USDC on Ethereum; see below for wstETH), signing
 with a Trezor through Foundry's `cast`:
